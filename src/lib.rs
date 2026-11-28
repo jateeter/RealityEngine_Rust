@@ -27,6 +27,7 @@ mod machine_routes;
 mod machine_view;
 pub mod participant_clock;
 pub mod pe;
+mod qdrant;
 mod runtime;
 mod sequences;
 mod simulation;
