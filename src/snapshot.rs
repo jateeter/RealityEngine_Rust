@@ -201,15 +201,20 @@ fn is_id(id: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// `RE_SNAPSHOT_STORE`: `memory` (default), `file:<dir>`, `off`. `qdrant:<url>`
-/// is phase 3 and is off until then, never a boot failure.
+/// `RE_SNAPSHOT_STORE`: `memory` (default), `file:<dir>`, `qdrant:<https url>`
+/// (RealityEngine_CI#900) or `off`. Anything else, a plaintext Qdrant
+/// included, is off with the reason in the log, never a boot failure.
 #[derive(Default)]
 pub(crate) enum Store {
     #[default]
     Memory,
     File(PathBuf),
+    Qdrant(crate::qdrant::Qdrant),
     Off,
 }
+
+/// A store call that could not be made: 503 `snapshot store unavailable`.
+type StoreResult<T> = Result<T, String>;
 
 #[derive(Default)]
 pub(crate) struct Snapshots {
@@ -225,7 +230,31 @@ impl Snapshots {
         } else if let Some(dir) = mode.strip_prefix("file:") {
             let _ = fs::create_dir_all(dir);
             Store::File(PathBuf::from(dir))
+        } else if mode == "off" {
+            Store::Off
+        } else if let Some(url) = mode.strip_prefix("qdrant:") {
+            let collection = std::env::var("RE_SNAPSHOT_COLLECTION")
+                .ok()
+                .filter(|c| !c.is_empty())
+                .unwrap_or_else(|| "re-snapshots".to_owned());
+            let instance = std::env::var("INSTANCE_UUID")
+                .ok()
+                .filter(|i| !i.is_empty())
+                .unwrap_or_else(|| "unidentified".to_owned());
+            match crate::qdrant::Qdrant::new(url, collection, instance) {
+                Some(q) => Store::Qdrant(q),
+                None => {
+                    // Never a plaintext link (ENGINEERING_CONTRACT, data in motion).
+                    eprintln!(
+                        "reality-engine: RE_SNAPSHOT_STORE=qdrant: needs an https URL; the snapshot store is off"
+                    );
+                    Store::Off
+                }
+            }
         } else {
+            eprintln!(
+                "reality-engine: RE_SNAPSHOT_STORE={mode} is not memory, file:<dir>, qdrant:<url> or off; the snapshot store is off"
+            );
             Store::Off
         };
         Self {
@@ -238,7 +267,7 @@ impl Snapshots {
         !matches!(self.store, Store::Off)
     }
 
-    fn put(&mut self, id: &str, body: &Value) {
+    fn put(&mut self, id: &str, body: &Value) -> StoreResult<()> {
         match &self.store {
             Store::File(dir) => {
                 let tmp = dir.join(format!("{id}.json.tmp"));
@@ -246,54 +275,126 @@ impl Snapshots {
                     let _ = fs::rename(tmp, dir.join(format!("{id}.json")));
                 }
             }
+            Store::Qdrant(q) => {
+                q.ensure_collection()?;
+                let lamport = body["kline"]["clocks"]["to"]["lamport"].clone();
+                let payload = json!({ "instance": q.instance, "id": id, "digest": body["digest"],
+                                      "scope": body["kline"]["scope"], "span": body["kline"]["span"],
+                                      "machines": body["corpus"]["machines"], "lamport": lamport,
+                                      "body": jcs(body) });
+                let point = json!({ "id": q.point_id(id), "vector": { "isre": sparse(&state_of(body)) },
+                                    "payload": payload });
+                q.call(
+                    "PUT",
+                    &format!("/collections/{}/points?wait=true", q.collection),
+                    Some(&json!({ "points": [point] })),
+                )?;
+            }
             _ => {
                 self.memory.insert(id.to_owned(), body.clone());
             }
         }
+        Ok(())
     }
 
-    fn get(&self, id: &str) -> Option<Value> {
+    fn get(&self, id: &str) -> StoreResult<Option<Value>> {
         if !is_id(id) {
-            return None;
+            return Ok(None);
         }
-        match &self.store {
-            Store::File(dir) => {
-                serde_json::from_str(&fs::read_to_string(dir.join(format!("{id}.json"))).ok()?).ok()
+        Ok(match &self.store {
+            Store::File(dir) => fs::read_to_string(dir.join(format!("{id}.json")))
+                .ok()
+                .and_then(|t| serde_json::from_str(&t).ok()),
+            Store::Qdrant(q) => {
+                q.ensure_collection()?;
+                let points = q.call(
+                    "POST",
+                    &format!("/collections/{}/points", q.collection),
+                    Some(&json!({ "ids": [q.point_id(id)], "with_payload": true })),
+                )?;
+                points
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|p| {
+                        p["payload"]["instance"] == q.instance.as_str() && p["payload"]["id"] == id
+                    })
+                    .and_then(|p| p["payload"]["body"].as_str())
+                    .and_then(|b| serde_json::from_str(b).ok())
             }
             _ => self.memory.get(id).cloned(),
-        }
+        })
     }
 
-    fn remove(&mut self, id: &str) -> bool {
-        if self.get(id).is_none() {
-            return false;
+    fn remove(&mut self, id: &str) -> StoreResult<bool> {
+        if self.get(id)?.is_none() {
+            return Ok(false);
         }
-        match &self.store {
+        Ok(match &self.store {
             Store::File(dir) => fs::remove_file(dir.join(format!("{id}.json"))).is_ok(),
+            Store::Qdrant(q) => {
+                q.call(
+                    "POST",
+                    &format!("/collections/{}/points/delete?wait=true", q.collection),
+                    Some(&json!({ "points": [q.point_id(id)] })),
+                )?;
+                true
+            }
             _ => self.memory.remove(id).is_some(),
-        }
+        })
     }
 
-    /// Every stored body, in no particular order.
-    fn bodies(&self) -> Vec<Value> {
-        match &self.store {
+    /// Every stored body, in no particular order. On Qdrant, every page of this
+    /// instance's points.
+    fn bodies(&self) -> StoreResult<Vec<Value>> {
+        Ok(match &self.store {
             Store::File(dir) => fs::read_dir(dir)
                 .into_iter()
                 .flatten()
                 .filter_map(|e| e.ok())
                 .filter_map(|e| {
                     let name = e.file_name().into_string().ok()?;
-                    self.get(name.strip_suffix(".json")?)
+                    self.get(name.strip_suffix(".json")?).ok().flatten()
                 })
                 .collect(),
+            Store::Qdrant(q) => {
+                q.ensure_collection()?;
+                let mut out = Vec::new();
+                let mut offset = Value::Null;
+                loop {
+                    let mut req = json!({ "filter": q.instance_filter(), "limit": 256,
+                                          "with_payload": true, "with_vector": false });
+                    if !offset.is_null() {
+                        req["offset"] = offset.clone();
+                    }
+                    let page = q.call(
+                        "POST",
+                        &format!("/collections/{}/points/scroll", q.collection),
+                        Some(&req),
+                    )?;
+                    out.extend(
+                        page["points"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|p| p["payload"]["body"].as_str())
+                            .filter_map(|b| serde_json::from_str::<Value>(b).ok()),
+                    );
+                    offset = page["next_page_offset"].clone();
+                    if offset.is_null() {
+                        break;
+                    }
+                }
+                out
+            }
             _ => self.memory.values().cloned().collect(),
-        }
+        })
     }
 
     /// `{id, digest, scope, span, machines}`, oldest first by `clocks.to.lamport`,
     /// then id: every store lists alike.
-    fn list(&self) -> Value {
-        let mut bodies = self.bodies();
+    fn list(&self) -> StoreResult<Value> {
+        let mut bodies = self.bodies()?;
         bodies.sort_by(|a, b| {
             let l = |v: &Value| {
                 v["kline"]["clocks"]["to"]["lamport"]
@@ -303,16 +404,37 @@ impl Snapshots {
             l(a).total_cmp(&l(b)).then_with(|| id_of(a).cmp(&id_of(b)))
         });
         let out: Vec<Value> = bodies.iter().map(summary).collect();
-        json!({ "snapshots": out })
+        Ok(json!({ "snapshots": out }))
     }
 
     /// The stored snapshots whose state is most like `query` (SURFACE_SPEC
     /// "Nearest", RealityEngine_CI#900): scored by the sparse dot product,
     /// above 0 only, highest first, then id, at most `limit`.
-    fn nearest(&self, query: &BTreeMap<i64, f64>, limit: usize) -> Value {
+    fn nearest(&self, query: &BTreeMap<i64, f64>, limit: usize) -> StoreResult<Value> {
         let mut scored: Vec<(f64, Value)> = Vec::new();
         if !query.is_empty() {
-            for b in self.bodies() {
+            let candidates = match &self.store {
+                // Qdrant's candidates; the engine scores and orders them (ties at
+                // the limit-th place are Qdrant's to break, SURFACE_SPEC "Nearest").
+                Store::Qdrant(q) => {
+                    q.ensure_collection()?;
+                    let res = q.call(
+                        "POST",
+                        &format!("/collections/{}/points/query", q.collection),
+                        Some(&json!({ "query": sparse(query), "using": "isre", "filter": q.instance_filter(),
+                                      "limit": limit, "with_payload": true })),
+                    )?;
+                    res["points"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|p| p["payload"]["body"].as_str())
+                        .filter_map(|b| serde_json::from_str::<Value>(b).ok())
+                        .collect()
+                }
+                _ => self.bodies()?,
+            };
+            for b in candidates {
                 let score = dot(query, &state_of(&b));
                 if score > 0.0 {
                     scored.push((score, b));
@@ -332,8 +454,20 @@ impl Snapshots {
                 e
             })
             .collect();
-        json!({ "snapshots": out })
+        Ok(json!({ "snapshots": out }))
     }
+}
+
+/// A state as Qdrant's sparse vector, cells ascending.
+fn sparse(state: &BTreeMap<i64, f64>) -> Value {
+    json!({ "indices": state.keys().collect::<Vec<_>>(), "values": state.values().collect::<Vec<_>>() })
+}
+
+fn unavailable(why: String) -> Response {
+    error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        format!("snapshot store unavailable: {why}"),
+    )
 }
 
 fn summary(b: &Value) -> Value {
@@ -772,7 +906,9 @@ pub(crate) async fn capture(State(engine): State<SharedEngine>, bytes: Bytes) ->
     match state.capture_snapshot(&body) {
         Ok(snap) => {
             let id = id_of(&snap);
-            state.snapshots.put(&id, &snap);
+            if let Err(why) = state.snapshots.put(&id, &snap) {
+                return unavailable(why);
+            }
             reply(
                 StatusCode::OK,
                 json!({ "id": id, "digest": snap["digest"], "span": snap["kline"]["span"] }),
@@ -813,10 +949,10 @@ pub(crate) async fn nearest(State(engine): State<SharedEngine>, bytes: Bytes) ->
             }
         },
     };
-    reply(
-        StatusCode::OK,
-        state.snapshots.nearest(&query, limit as usize),
-    )
+    match state.snapshots.nearest(&query, limit as usize) {
+        Ok(found) => reply(StatusCode::OK, found),
+        Err(why) => unavailable(why),
+    }
 }
 
 pub(crate) async fn list(State(engine): State<SharedEngine>) -> Response {
@@ -829,7 +965,10 @@ pub(crate) async fn list(State(engine): State<SharedEngine>) -> Response {
     if !state.snapshots.enabled() {
         return disabled();
     }
-    reply(StatusCode::OK, state.snapshots.list())
+    match state.snapshots.list() {
+        Ok(listing) => reply(StatusCode::OK, listing),
+        Err(why) => unavailable(why),
+    }
 }
 
 /// `GET /api/runtime/snapshot/:id`.
@@ -844,8 +983,9 @@ pub(crate) async fn get(State(engine): State<SharedEngine>, Path(id): Path<Strin
         return disabled();
     }
     match state.snapshots.get(&id) {
-        Some(snap) => reply(StatusCode::OK, snap),
-        None => error(StatusCode::NOT_FOUND, format!("no snapshot {id}")),
+        Ok(Some(snap)) => reply(StatusCode::OK, snap),
+        Ok(None) => error(StatusCode::NOT_FOUND, format!("no snapshot {id}")),
+        Err(why) => unavailable(why),
     }
 }
 
@@ -860,10 +1000,10 @@ pub(crate) async fn delete(State(engine): State<SharedEngine>, Path(id): Path<St
     if !state.snapshots.enabled() {
         return disabled();
     }
-    if state.snapshots.remove(&id) {
-        reply(StatusCode::OK, json!({ "deleted": id }))
-    } else {
-        error(StatusCode::NOT_FOUND, format!("no snapshot {id}"))
+    match state.snapshots.remove(&id) {
+        Ok(true) => reply(StatusCode::OK, json!({ "deleted": id })),
+        Ok(false) => error(StatusCode::NOT_FOUND, format!("no snapshot {id}")),
+        Err(why) => unavailable(why),
     }
 }
 
@@ -883,8 +1023,9 @@ pub(crate) async fn restore(State(engine): State<SharedEngine>, bytes: Bytes) ->
         body["snapshot"].clone()
     } else if let Some(id) = body["id"].as_str() {
         match state.snapshots.get(id) {
-            Some(s) => s,
-            None => return error(StatusCode::NOT_FOUND, format!("no snapshot {id}")),
+            Ok(Some(s)) => s,
+            Ok(None) => return error(StatusCode::NOT_FOUND, format!("no snapshot {id}")),
+            Err(why) => return unavailable(why),
         }
     } else {
         return error(
