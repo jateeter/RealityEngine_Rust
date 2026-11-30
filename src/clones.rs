@@ -331,12 +331,54 @@ fn query_value(query: Option<&str>, key: &str) -> Option<String> {
 }
 
 impl Engine {
+    /// The replica clone (SURFACE_SPEC "Replica clone: no asset, no envelope";
+    /// RealityEngine_CI#935): the machine cloned for another instance, a sandbox
+    /// replica. Nothing is registered, allocated or counted, and no cloneable
+    /// gate applies. The answer is the declared form exactly as the corpus
+    /// fingerprint hashes it, with its line hash.
+    fn replica_clone(&self, machine_id: &str) -> Response {
+        let Some(m) = self.machines.get(machine_id) else {
+            return plain(StatusCode::NOT_FOUND, "Machine not found");
+        };
+        let declared = if m.declared.is_object() {
+            m.declared.clone()
+        } else {
+            json!({ "name": m.name })
+        };
+        let mut body = json!({
+            "replica": true,
+            "machineId": machine_id,
+            "engineInstance": if self.engine_instance.is_empty() { Value::Null } else { json!(self.engine_instance) },
+            "name": m.name,
+            "sha256": kline::sha256_hex(kline::jcs(&declared).as_bytes()),
+            "declared": declared,
+        });
+        if let Some(template) = &m.clone_of {
+            let mut held = json!({
+                "assetId": m.asset_id, "envelopeId": m.envelope_id,
+                "cloneOf": template, "cloneId": machine_id,
+            });
+            if let Some(c) = self.clone_space.by_id(machine_id) {
+                held["generation"] = json!(c.generation);
+            }
+            body["asset"] = held;
+        }
+        (StatusCode::OK, Json(body)).into_response()
+    }
+
     /// `POST /api/engine/clone/machine/:machineId`, the checks in the
     /// specification's order, so engines refusing the same request refuse it
     /// alike.
     fn clone_machine(&mut self, machine_id: &str, asset: &str, envelope: &str) -> Response {
+        // Neither driver: a replica clone (RealityEngine_CI#935).
+        if asset.is_empty() && envelope.is_empty() {
+            return self.replica_clone(machine_id);
+        }
         if asset.is_empty() || envelope.is_empty() {
-            return plain(StatusCode::BAD_REQUEST, "asset and envelope are required");
+            return plain(
+                StatusCode::BAD_REQUEST,
+                "asset and envelope go together: give both, or neither for a replica clone",
+            );
         }
         let Some(template) = self.machines.get(machine_id) else {
             return plain(StatusCode::NOT_FOUND, "Machine not found");
@@ -684,6 +726,32 @@ mod tests {
         assert_eq!(
             bus,
             &json!({"id": "machine-bus", "cloneable": false, "reason": "bus-target", "n": null})
+        );
+
+        // The replica clone (CI#935): neither driver, nothing registered, any machine,
+        // even one the clone space refuses, answered verbatim with its line hash.
+        let before = send(&app, "GET", "/api/machines", None).await.1;
+        let (status, r) = send(&app, "POST", "/api/engine/clone/machine/machine-bus", None).await;
+        assert_eq!(status, StatusCode::OK, "{r}");
+        assert_eq!(r["replica"], json!(true));
+        assert_eq!(
+            r["sha256"],
+            json!(kline::sha256_hex(kline::jcs(&r["declared"]).as_bytes()))
+        );
+        assert!(
+            r.get("asset").is_none(),
+            "no asset on a machine that is not a clone"
+        );
+        assert_eq!(
+            send(&app, "GET", "/api/machines", None).await.1,
+            before,
+            "nothing registered"
+        );
+        assert_eq!(
+            send(&app, "POST", "/api/engine/clone/machine/nope", None)
+                .await
+                .0,
+            StatusCode::NOT_FOUND
         );
 
         // The refusals, in the specified order.
