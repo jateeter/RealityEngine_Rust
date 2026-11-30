@@ -1392,9 +1392,19 @@ impl Engine {
                 json!(kline::FEEDBACK_HOPS_DEFAULT),
             ),
             control(
+                "klineFlowCapture",
+                json!(self.klines.controls.flow_capture),
+                json!(false),
+            ),
+            control(
                 "klineMaxSpan",
                 json!(self.klines.controls.max_span),
                 json!(kline::MAX_SPAN_DEFAULT),
+            ),
+            control(
+                "klineQuietSteps",
+                json!(self.klines.controls.quiet_steps),
+                json!(kline::QUIET_STEPS_DEFAULT),
             ),
             control(
                 "klineStoreMaxBytes",
@@ -1511,6 +1521,22 @@ impl Engine {
                     self.klines.controls.capture = false;
                 }
             }
+            // Phase 2, flow windows (SURFACE_SPEC "Flow windows"): both apply at open.
+            "klineFlowCapture" => self.klines.controls.flow_capture = boolean()?,
+            "klineQuietSteps" => {
+                let n = value
+                    .as_f64()
+                    .filter(|n| {
+                        *n >= 1.0 && *n <= kline::QUIET_STEPS_MAX as f64 && n.fract() == 0.0
+                    })
+                    .ok_or_else(|| {
+                        EngineError::bad_request(format!(
+                            "klineQuietSteps requires a whole-number `value` in [1, {}]",
+                            kline::QUIET_STEPS_MAX
+                        ))
+                    })?;
+                self.klines.controls.quiet_steps = n as u64;
+            }
             "klineMaxSpan" => {
                 // applied to K-lines that open after it changes (SURFACE_SPEC "Windows")
                 let n = value
@@ -1602,6 +1628,8 @@ impl Engine {
                 self.klines.controls.feedback_hops = kline::FEEDBACK_HOPS_DEFAULT
             }
             "klineMaxSpan" => self.klines.controls.max_span = kline::MAX_SPAN_DEFAULT,
+            "klineFlowCapture" => self.klines.controls.flow_capture = false,
+            "klineQuietSteps" => self.klines.controls.quiet_steps = kline::QUIET_STEPS_DEFAULT,
             "klineStoreMaxBytes" => {
                 self.klines.controls.store_max_bytes = kline::STORE_MAX_BYTES_DEFAULT;
                 self.klines.refresh_budget();
@@ -3235,7 +3263,9 @@ mod tests {
                 engine("includePerceptualSpace", json!(true)),
                 engine("klineCapture", json!(false)),
                 engine("klineFeedbackHops", json!(3)),
+                engine("klineFlowCapture", json!(false)),
                 engine("klineMaxSpan", json!(256)),
+                engine("klineQuietSteps", json!(3)),
                 engine("klineStoreMaxBytes", json!(2147483648_u64)),
                 engine("machineJsonSummary", json!(false)),
                 engine("phaseDetail", json!(false)),
@@ -3552,6 +3582,88 @@ mod tests {
             body,
             json!({ "error": "CESs are not disjoint", "machine": "ND", "events": ["y"] })
         );
+    }
+
+    /// SURFACE_SPEC "Flow windows" (readings 14-21): the cases C++ covers.
+    #[tokio::test]
+    async fn kline_flow_windows() {
+        let flow = || {
+            kl_machine(
+                "Flow",
+                (0, 2),
+                (2, 1),
+                vec![
+                    kl_event("f1", &[1, 1], true, &["f2"], &[]),
+                    kl_event("f2", &[1, 0], false, &[], &[1]),
+                ],
+            )
+        };
+        let put = |app: &Router, name: &'static str, value: Value| {
+            let app = app.clone();
+            async move {
+                let (status, body) = send(
+                    &app,
+                    "PUT",
+                    &format!("/api/engine/config/{name}"),
+                    Some(json!({ "value": value })),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{name}: {body}");
+            }
+        };
+        let app = app_with_machines(vec![flow()]).await;
+        put(&app, "klineCapture", json!(true)).await;
+        put(&app, "klineFlowCapture", json!(true)).await;
+        kl_drive(
+            &app,
+            &[
+                &[(0, 1.0)],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[(0, 1.0), (1, 1.0)],
+                &[(0, 1.0)],
+                &[],
+                &[],
+                &[],
+                &[],
+            ],
+        )
+        .await;
+        let recs = kl_records(&app).await;
+        let a = kl_find(&recs, "Flow", "outcome", "quiescent", 0).expect("a quiescent flow K-line");
+        assert_eq!(a["kind"], "flow");
+        assert!(a["focal"]["sequence"].is_null());
+        assert_eq!(a["close"]["step"], json!(4));
+        assert_eq!(a["episodes"], json!([]));
+        assert_eq!(a["window"]["quietSteps"], json!(3));
+        assert_eq!(
+            a["interest"],
+            json!({ "isre": [[0, 4], [1, 1]], "osre": [[0, 5]], "rest": null })
+        );
+        let b = kl_find(&recs, "Flow", "outcome", "quiescent", 5)
+            .expect("the flow K-line with its episode");
+        let e = kl_find(&recs, "Flow", "outcome", "completed", 5).expect("the episode");
+        assert_eq!(b["close"]["step"], json!(10));
+        assert_eq!(b["episodes"], json!([e["id"]]));
+        assert_eq!(kl_word(b), ["f1@5", "f2@6"]);
+        assert_eq!(b["path"][0]["sequence"], "seq");
+        assert_eq!(b["interest"]["rest"], json!(4));
+
+        let app = app_with_machines(vec![flow()]).await;
+        put(&app, "klineCapture", json!(true)).await;
+        put(&app, "klineFlowCapture", json!(true)).await;
+        put(&app, "klineMaxSpan", json!(2)).await;
+        kl_drive(&app, &[&[(0, 1.0)], &[(1, 1.0)], &[(0, 1.0)]]).await;
+        put(&app, "klineFlowCapture", json!(false)).await;
+        kl_drive(&app, &[&[], &[], &[], &[]]).await;
+        let recs = kl_records(&app).await;
+        let w = kl_find(&recs, "Flow", "outcome", "windowed", 0).expect("windowed");
+        let c = kl_find(&recs, "Flow", "reason", "continuation", 2).expect("its continuation");
+        assert_eq!(c["continues"], w["id"]);
+        assert_eq!(c["kind"], "flow");
+        assert_eq!(c["activeBefore"], w["activeAfter"]);
     }
 
     async fn app_with_machines(machines: Vec<Value>) -> Router {

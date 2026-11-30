@@ -148,6 +148,9 @@ pub(crate) const STORE_MAX_BYTES_MAX: u64 = 9_007_199_254_740_991;
 /// klineMaxSpan (SURFACE_SPEC "Windows", the span limit).
 pub(crate) const MAX_SPAN_DEFAULT: u64 = 256;
 pub(crate) const MAX_SPAN_MAX: u64 = 65_536;
+/// klineQuietSteps (SURFACE_SPEC "Flow windows").
+pub(crate) const QUIET_STEPS_DEFAULT: u64 = 3;
+pub(crate) const QUIET_STEPS_MAX: u64 = 1_024;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Controls {
@@ -156,6 +159,10 @@ pub(crate) struct Controls {
     pub(crate) store_max_bytes: u64,
     /// Applied to K-lines that open after it changes.
     pub(crate) max_span: u64,
+    /// Phase 2, flow windows: whether new flow K-lines open, and the quiet
+    /// steps that close one (SURFACE_SPEC "Flow windows").
+    pub(crate) flow_capture: bool,
+    pub(crate) quiet_steps: u64,
 }
 
 impl Default for Controls {
@@ -165,6 +172,8 @@ impl Default for Controls {
             feedback_hops: FEEDBACK_HOPS_DEFAULT,
             store_max_bytes: STORE_MAX_BYTES_DEFAULT,
             max_span: MAX_SPAN_DEFAULT,
+            flow_capture: false,
+            quiet_steps: QUIET_STEPS_DEFAULT,
         }
     }
 }
@@ -921,11 +930,17 @@ struct PathEntry {
     step: i64,
     milestone: bool,
     outputs: Value,
+    /// A flow K-line's entries name their sequence (reading 18).
+    sequence: String,
 }
 
 impl PathEntry {
     fn json(&self) -> Value {
-        json!({ "event": self.event, "step": self.step, "milestone": self.milestone, "outputs": self.outputs })
+        let mut j = json!({ "event": self.event, "step": self.step, "milestone": self.milestone, "outputs": self.outputs });
+        if !self.sequence.is_empty() {
+            j["sequence"] = json!(self.sequence);
+        }
+        j
     }
 }
 
@@ -960,7 +975,15 @@ struct Open {
     hist_osre: BTreeMap<i64, i64>,
     claim: String,
     join: String,
+    // phase 2: a flow K-line (SURFACE_SPEC "Flow windows", readings 14-21)
+    kind: String,
+    quiet_steps: i64,
+    quiet: i64,
+    episodes: Vec<String>,
 }
+
+/// A machine's settled pair: (step, ISRE cells, OSRE cells); step -1 is the zero pair.
+type SettledPair = (i64, BTreeMap<i64, f64>, BTreeMap<i64, f64>);
 
 /// Who fed a machine at a step (reading 4).
 #[derive(Clone, Debug)]
@@ -975,6 +998,7 @@ struct Feeder {
 /// holding what its predecessor held (reading 3).
 #[derive(Clone, Debug)]
 struct Carry {
+    kind: String,
     machine: String,
     sequence: String,
     reason: String,
@@ -1198,6 +1222,8 @@ struct Touch {
     rank: i64,
     activator: String,
     carry: Option<usize>,
+    /// A flow K-line (phase 2): ticks after its machine's episodes.
+    is_flow: bool,
 }
 
 /// GET /api/klines filters.
@@ -1232,6 +1258,8 @@ pub(crate) struct Tracker {
     chains: BTreeMap<String, Chain>,
     member_of: BTreeMap<String, String>,
     baseline_set: bool,
+    /// Each machine's settled pair (reading 15): absent is the zero pair.
+    rest: BTreeMap<String, SettledPair>,
 }
 
 impl Default for Tracker {
@@ -1256,6 +1284,7 @@ impl Default for Tracker {
             chains: BTreeMap::new(),
             member_of: BTreeMap::new(),
             baseline_set: false,
+            rest: BTreeMap::new(),
         }
     }
 }
@@ -1379,6 +1408,8 @@ impl Tracker {
             activator: activator.to_owned(),
             reason: reason.to_owned(),
             rank: rank_of(reason),
+            kind: "episode".to_owned(),
+            quiet_steps: self.controls.quiet_steps as i64,
             max_span: self.controls.max_span as i64,
             rest: -1,
             open: self.stamp(0, k, commit),
@@ -1564,6 +1595,7 @@ impl Tracker {
                     step: k,
                     milestone: !ev.outputs.is_empty() && !ev.next_ids.is_empty(),
                     outputs: Value::Array(ev.outputs.iter().map(|o| json!(o.vector)).collect()),
+                    sequence: String::new(),
                 };
 
                 // 1. Continuations and feedback K-lines of the previous step's closes.
@@ -1763,6 +1795,7 @@ impl Tracker {
                             t.close_outcome = "fed-back".to_owned();
                             t.carry = Some(next_carries.len());
                             next_carries.push(Carry {
+                                kind: "episode".to_owned(),
                                 machine: (*name).to_owned(),
                                 sequence: sid.clone(),
                                 reason: "feedback".to_owned(),
@@ -1775,6 +1808,7 @@ impl Tracker {
                             t.close_outcome = "windowed".to_owned();
                             t.carry = Some(next_carries.len());
                             next_carries.push(Carry {
+                                kind: "episode".to_owned(),
                                 machine: (*name).to_owned(),
                                 sequence: sid.clone(),
                                 reason: "continuation".to_owned(),
@@ -1887,9 +1921,134 @@ impl Tracker {
         }
         self.sustain.retain(|s| s.through >= 0);
 
+        // ── Flow windows (phase 2), per machine, after its sequences (readings 14-21) ──
+        for (name, (m, result)) in &by_name {
+            let Some(result) = result else { continue };
+            let transition = &result["transitionResult"];
+            let (in_region, out_region) = regions(m).unwrap_or(((0, 0), (0, 0)));
+            let mut machine_matched: Vec<(String, &Event)> = Vec::new();
+            for (sid, seq) in &m.sequences {
+                let Some(sr) = transition["sequenceResults"].get(sid) else {
+                    continue;
+                };
+                let mut ids: Vec<String> = sr["matchedEvents"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|e| e.as_str().map(str::to_owned))
+                    .collect();
+                ids.sort();
+                ids.dedup();
+                for e in ids {
+                    if let Some(ev) = seq.events.get(&e) {
+                        machine_matched.push((sid.clone(), ev));
+                    }
+                }
+            }
+            let final_matched = machine_matched.iter().any(|(_, ev)| ev.next_ids.is_empty());
+            let non_initial_active = self.current.get(*name).into_iter().flatten().any(|a| {
+                m.sequences
+                    .get(&a.sequence)
+                    .and_then(|s| s.events.get(&a.event))
+                    .is_some_and(|ev| !ev.initial)
+            });
+            let at_rest = !final_matched && !non_initial_active;
+            let cur_in = cells_in(&rec.isre, in_region);
+            let cur_out = cells_in(&rec.osre, out_region);
+            let (rest_step, rest_in, rest_out) =
+                self.rest
+                    .get(*name)
+                    .cloned()
+                    .unwrap_or((-1, BTreeMap::new(), BTreeMap::new()));
+            let mut fi: Option<(bool, usize)> = (0..self.open.len())
+                .find(|i| {
+                    self.open[*i].kind == "flow" && self.open[*i].machine == *name && still_open[*i]
+                })
+                .map(|i| (false, i));
+            let flow_open = |reason: &str| -> Open {
+                let mut kl = self.new_open(name, m, "", reason, "", k, v.commit);
+                kl.kind = "flow".to_owned();
+                kl.rank = 0;
+                kl.rest = rest_step;
+                kl.rest_in = rest_in.clone();
+                kl.rest_out = rest_out.clone();
+                kl
+            };
+            if fi.is_none()
+                && let Some(c) = carries
+                    .iter()
+                    .find(|c| c.kind == "flow" && c.machine == *name)
+            {
+                let mut kl = flow_open("continuation");
+                kl.continues = c.continues.clone();
+                opened.push(kl);
+                fi = Some((true, opened.len() - 1));
+            }
+            if fi.is_none()
+                && self.controls.flow_capture
+                && (deviation(&cur_in, &rest_in) != 0
+                    || deviation(&cur_out, &rest_out) != 0
+                    || !at_rest)
+            {
+                opened.push(flow_open("departure"));
+                fi = Some((true, opened.len() - 1));
+            }
+            let Some((is_new, i)) = fi else { continue };
+            let quiet = at_rest
+                && self.record_for(k - 1).is_some_and(|p| {
+                    cells_in(&p.isre, in_region) == cur_in
+                        && cells_in(&p.osre, out_region) == cur_out
+                });
+            let fl: &mut Open = if is_new {
+                &mut opened[i]
+            } else {
+                &mut self.open[i]
+            };
+            for (sid, ev) in &machine_matched {
+                fl.path.push(PathEntry {
+                    event: ev.id.clone(),
+                    step: k,
+                    milestone: !ev.outputs.is_empty() && !ev.next_ids.is_empty(),
+                    outputs: Value::Array(ev.outputs.iter().map(|o| json!(o.vector)).collect()),
+                    sequence: sid.clone(),
+                });
+            }
+            fl.quiet = if quiet { fl.quiet + 1 } else { 0 };
+            let mut t = Touch {
+                open_index: i,
+                is_new,
+                is_flow: true,
+                machine: (*name).to_owned(),
+                open_step: fl.open.step,
+                ..Touch::default()
+            };
+            if fl.quiet >= fl.quiet_steps {
+                t.close_outcome = "quiescent".to_owned();
+                // The machine settled here (reading 15).
+                self.rest.insert((*name).to_owned(), (k, cur_in, cur_out));
+            } else if k - fl.open.step + 1 >= fl.max_span {
+                t.close_outcome = "windowed".to_owned();
+                t.carry = Some(next_carries.len());
+                next_carries.push(Carry {
+                    kind: "flow".to_owned(),
+                    machine: (*name).to_owned(),
+                    sequence: String::new(),
+                    reason: "continuation".to_owned(),
+                    continues: String::new(),
+                    chain: String::new(),
+                    held: BTreeSet::new(),
+                    fed_by: Vec::new(),
+                });
+            }
+            if !is_new && !t.close_outcome.is_empty() {
+                still_open[i] = false;
+            }
+            touches.push(t);
+        }
+
         // Chains of the new K-lines (reading 11), against the chains before this step.
         for t in &touches {
-            if !t.is_new || !t.sustain_end_of.is_empty() {
+            if !t.is_new || !t.sustain_end_of.is_empty() || t.is_flow {
                 continue;
             }
             let reason = opened[t.open_index].reason.clone();
@@ -1933,17 +2092,28 @@ impl Tracker {
         }
 
         // ── Ticks, in record order (a stable sort) ──
+        // A machine's flow K-line comes after its episodes (reading 20).
         touches.sort_by(|a, b| {
-            (&a.machine, &a.sequence, a.open_step, a.rank, &a.activator).cmp(&(
-                &b.machine,
-                &b.sequence,
-                b.open_step,
-                b.rank,
-                &b.activator,
-            ))
+            (
+                &a.machine,
+                a.is_flow,
+                &a.sequence,
+                a.open_step,
+                a.rank,
+                &a.activator,
+            )
+                .cmp(&(
+                    &b.machine,
+                    b.is_flow,
+                    &b.sequence,
+                    b.open_step,
+                    b.rank,
+                    &b.activator,
+                ))
         });
         let mut lines: Vec<Value> = Vec::new();
-        for t in &touches {
+        for ti in 0..touches.len() {
+            let t = &touches[ti];
             if !t.sustain_end_of.is_empty() {
                 let l = self.tick()?;
                 lines.push(json!({
@@ -1952,7 +2122,34 @@ impl Tracker {
                 }));
                 continue;
             }
-            if t.is_new {
+            if t.is_flow {
+                // A flow K-line: no chain, and its machine's episodes that opened
+                // on this step, ticked already (readings 19 and 20).
+                if t.is_new {
+                    let lamport = self.tick()?;
+                    let kl = &mut opened[t.open_index];
+                    kl.open.lamport = lamport;
+                    kl.id = format!("{}:{}", self.instance, lamport);
+                    kl.chain = kl.id.clone();
+                }
+                let episodes: Vec<String> = touches[..ti]
+                    .iter()
+                    .filter(|e| {
+                        !e.is_flow
+                            && e.is_new
+                            && e.sustain_end_of.is_empty()
+                            && e.machine == t.machine
+                            && e.open_step == k
+                    })
+                    .map(|e| opened[e.open_index].id.clone())
+                    .collect();
+                let kl = if t.is_new {
+                    &mut opened[t.open_index]
+                } else {
+                    &mut self.open[t.open_index]
+                };
+                kl.episodes.extend(episodes);
+            } else if t.is_new {
                 let lamport = self.tick()?;
                 let id = format!("{}:{}", self.instance, lamport);
                 let kl = &mut opened[t.open_index];
@@ -2291,19 +2488,20 @@ impl Tracker {
         let mut rec = json!({
             "format": "re-kline/2",
             "id": k.id,
-            "kind": "episode",
+            "kind": if k.kind.is_empty() { "episode" } else { k.kind.as_str() },
             "corpus": { "algorithm": "sha256/resident-declared-v1", "fingerprint": self.fingerprint },
-            "focal": { "machine": k.machine, "sequence": k.sequence },
+            "focal": { "machine": k.machine, "sequence": if k.kind == "flow" { Value::Null } else { json!(k.sequence) } },
             "outcome": outcome,
             "reason": reason,
             "open": open,
             "chain": if k.chain.is_empty() { k.id.clone() } else { k.chain.clone() },
             "fedBy": k.fed_by,
             "continues": if k.continues.is_empty() { Value::Null } else { json!(k.continues) },
-            "episodes": [],
+            "episodes": k.episodes,
             "interest": { "rest": if k.rest < 0 { Value::Null } else { json!(k.rest) },
                           "isre": hist(&k.hist_isre), "osre": hist(&k.hist_osre) },
-            "window": { "maxSpan": k.max_span, "quietSteps": null },
+            "window": { "maxSpan": k.max_span,
+                        "quietSteps": if k.kind == "flow" { json!(k.quiet_steps) } else { Value::Null } },
             "close": close.json(),
             "path": k.path.iter().map(PathEntry::json).collect::<Vec<_>>(),
             "difference": difference,
@@ -2375,6 +2573,7 @@ impl Tracker {
         self.carries.clear();
         self.chains.clear();
         self.member_of.clear();
+        self.rest.clear(); // every machine's rest is the zero pair again (reading 15)
         self.persist_step(&lines)?;
         self.ring.clear();
         self.baseline.clear();
@@ -2426,6 +2625,7 @@ impl Tracker {
         }
         self.carries.retain(|c| c.machine != machine);
         self.drop_dead_chains();
+        self.rest.remove(machine);
         self.current.remove(machine);
         self.persist_step(&lines)
     }
@@ -2450,6 +2650,8 @@ impl Tracker {
                     "restOut": kl.rest_out.iter().map(|(i, x)| json!([i, x])).collect::<Vec<_>>(),
                     "histIsre": kl.hist_isre.iter().map(|(d, n)| json!([d, n])).collect::<Vec<_>>(),
                     "histOsre": kl.hist_osre.iter().map(|(d, n)| json!([d, n])).collect::<Vec<_>>(),
+                    "kind": if kl.kind.is_empty() { "episode" } else { kl.kind.as_str() },
+                    "quietSteps": kl.quiet_steps, "quiet": kl.quiet, "episodes": kl.episodes,
                 })
             })
             .collect();
@@ -2501,6 +2703,7 @@ impl Tracker {
                         step: number(&p["step"]) as i64,
                         milestone: p["milestone"].as_bool().unwrap_or(false),
                         outputs: p["outputs"].clone(),
+                        sequence: p["sequence"].as_str().unwrap_or_default().to_owned(),
                     })
                     .collect(),
                 focal_pairs: o["focalPairs"].as_array().cloned().unwrap_or_default(),
@@ -2522,6 +2725,16 @@ impl Tracker {
                     .into_iter()
                     .flatten()
                     .map(|h| (h[0].as_i64().unwrap_or(0), h[1].as_i64().unwrap_or(0)))
+                    .collect(),
+                kind: o["kind"].as_str().unwrap_or("episode").to_owned(),
+                quiet_steps: o["quietSteps"]
+                    .as_i64()
+                    .unwrap_or(QUIET_STEPS_DEFAULT as i64),
+                episodes: o["episodes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|x| x.as_str().map(str::to_owned))
                     .collect(),
                 hist_osre: o["histOsre"]
                     .as_array()
@@ -2573,6 +2786,7 @@ impl Tracker {
         self.chains.clear();
         self.member_of.clear();
         self.baseline_set = false;
+        self.rest.clear();
         self.closed.clear();
         self.ring.clear();
         self.baseline.clear();
@@ -2608,7 +2822,8 @@ impl Tracker {
             .into_iter()
             .map(|kl| {
                 json!({
-                    "id": kl.id, "focal": { "machine": kl.machine, "sequence": kl.sequence },
+                    "id": kl.id, "kind": if kl.kind.is_empty() { "episode" } else { kl.kind.as_str() },
+                    "focal": { "machine": kl.machine, "sequence": if kl.kind == "flow" { Value::Null } else { json!(kl.sequence) } },
                     "open": kl.open.json(), "path": kl.path.iter().map(PathEntry::json).collect::<Vec<_>>(),
                     "held": kl.held,
                 })
@@ -2731,6 +2946,8 @@ impl Tracker {
         });
         if !v1 {
             controls["klineMaxSpan"] = json!(self.controls.max_span);
+            controls["klineFlowCapture"] = json!(self.controls.flow_capture);
+            controls["klineQuietSteps"] = json!(self.controls.quiet_steps);
         }
         let header = json!({
             "format": if v1 { "re-kline-bundle/1" } else { "re-kline-bundle/2" },
