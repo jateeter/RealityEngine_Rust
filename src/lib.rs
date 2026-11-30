@@ -46,6 +46,23 @@ pub struct EngineError {
 }
 
 impl EngineError {
+    /// SURFACE_SPEC "CESs are disjoint": 422, nothing interned. The body is the
+    /// spec's `{error, machine, events}`, carried as the message and served
+    /// whole by `error_response`.
+    fn not_disjoint(machine: &str, events: Vec<String>) -> Self {
+        Self {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            message:
+                json!({ "error": "CESs are not disjoint", "machine": machine, "events": events })
+                    .to_string(),
+        }
+    }
+
+    fn is_not_disjoint(&self) -> bool {
+        self.status == StatusCode::UNPROCESSABLE_ENTITY
+            && self.message.contains("\"CESs are not disjoint\"")
+    }
+
     fn bad_request(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,
@@ -493,6 +510,10 @@ impl Machine {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
+        let bad = ces_disjoint_violations(&sequences_json);
+        if !bad.is_empty() {
+            return Err(EngineError::not_disjoint(&name, bad));
+        }
         let mut sequences = BTreeMap::new();
         let mut first_event_width = 0;
 
@@ -1099,10 +1120,20 @@ impl Engine {
             if let Some(object) = definition.as_object_mut() {
                 object.insert("id".to_owned(), json!(id));
             }
-            self.load_machine(definition).map_err(|error| EngineError {
-                status: error.status,
-                message: format!("{}: {}", path.display(), error.message),
-            })?;
+            match self.load_machine(definition) {
+                Ok(_) => {}
+                // Not interned, logged with the reason; the rest of the corpus loads.
+                Err(error) if error.is_not_disjoint() => {
+                    eprintln!("Refused {}: {}", path.display(), error.message);
+                    continue;
+                }
+                Err(error) => {
+                    return Err(EngineError {
+                        status: error.status,
+                        message: format!("{}: {}", path.display(), error.message),
+                    });
+                }
+            }
             self.record_source_file(&id, &path);
             loaded += 1;
         }
@@ -1361,6 +1392,11 @@ impl Engine {
                 json!(kline::FEEDBACK_HOPS_DEFAULT),
             ),
             control(
+                "klineMaxSpan",
+                json!(self.klines.controls.max_span),
+                json!(kline::MAX_SPAN_DEFAULT),
+            ),
+            control(
                 "klineStoreMaxBytes",
                 json!(self.klines.controls.store_max_bytes),
                 json!(kline::STORE_MAX_BYTES_DEFAULT),
@@ -1467,10 +1503,26 @@ impl Engine {
                 if on && !self.klines.controls.capture {
                     if let Err(error) = self.klines.start_capture() {
                         kline_failed(&mut self.klines, &error);
+                    } else {
+                        // Mid-drive: the paths in flight open `entry` K-lines.
+                        self.klines.set_baseline(&self.machines);
                     }
                 } else if !on {
                     self.klines.controls.capture = false;
                 }
+            }
+            "klineMaxSpan" => {
+                // applied to K-lines that open after it changes (SURFACE_SPEC "Windows")
+                let n = value
+                    .as_f64()
+                    .filter(|n| *n >= 1.0 && *n <= kline::MAX_SPAN_MAX as f64 && n.fract() == 0.0)
+                    .ok_or_else(|| {
+                        EngineError::bad_request(format!(
+                            "klineMaxSpan requires a whole-number `value` in [1, {}]",
+                            kline::MAX_SPAN_MAX
+                        ))
+                    })?;
+                self.klines.controls.max_span = n as u64;
             }
             "klineFeedbackHops" | "klineStoreMaxBytes" => {
                 let max = if name == "klineFeedbackHops" {
@@ -1549,6 +1601,7 @@ impl Engine {
             "klineFeedbackHops" => {
                 self.klines.controls.feedback_hops = kline::FEEDBACK_HOPS_DEFAULT
             }
+            "klineMaxSpan" => self.klines.controls.max_span = kline::MAX_SPAN_DEFAULT,
             "klineStoreMaxBytes" => {
                 self.klines.controls.store_max_bytes = kline::STORE_MAX_BYTES_DEFAULT;
                 self.klines.refresh_budget();
@@ -2041,7 +2094,41 @@ impl Engine {
 type SharedEngine = Arc<RwLock<Engine>>;
 
 fn error_response(error: EngineError) -> (StatusCode, Json<Value>) {
+    if error.is_not_disjoint()
+        && let Ok(body) = serde_json::from_str::<Value>(&error.message)
+    {
+        return (error.status, Json(body));
+    }
     (error.status, Json(json!({ "error": error.message })))
+}
+
+/// The event ids that break CES disjointness, sorted and unique: a repeated
+/// role in a sequence, or a nextEventIds entry naming an event outside it.
+fn ces_disjoint_violations(sequences: &[Value]) -> Vec<String> {
+    let mut bad: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for seq in sequences {
+        let events = seq["events"].as_array().cloned().unwrap_or_default();
+        let mut own: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for e in &events {
+            let id = e["id"].as_str().unwrap_or_default().to_owned();
+            if !own.insert(id.clone()) {
+                bad.insert(id);
+            }
+        }
+        for e in &events {
+            for n in e["nextEventIds"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                if !own.contains(n) {
+                    bad.insert(n.to_owned());
+                }
+            }
+        }
+    }
+    bad.into_iter().collect()
 }
 
 fn json_rejection(error: JsonRejection) -> (StatusCode, Json<Value>) {
@@ -2207,10 +2294,16 @@ async fn klines_list(
         )));
     };
     let state = engine.read().map_err(|_| error_response(lock_error()))?;
-    Ok(Json(state.klines.list(
-        get("outcome"),
-        get("machine"),
-        get("sequence"),
+    let filter = kline::ListFilter {
+        outcome: get("outcome"),
+        machine: get("machine"),
+        sequence: get("sequence"),
+        kind: get("kind"),
+        open_reason: get("openReason"),
+        chain: get("chain"),
+    };
+    Ok(Json(state.klines.list_filtered(
+        &filter,
         since,
         limit.min(usize::MAX as u64) as usize,
     )))
@@ -3142,6 +3235,7 @@ mod tests {
                 engine("includePerceptualSpace", json!(true)),
                 engine("klineCapture", json!(false)),
                 engine("klineFeedbackHops", json!(3)),
+                engine("klineMaxSpan", json!(256)),
                 engine("klineStoreMaxBytes", json!(2147483648_u64)),
                 engine("machineJsonSummary", json!(false)),
                 engine("phaseDetail", json!(false)),
@@ -3182,6 +3276,293 @@ mod tests {
     /// the open table; an abandoned path names its first failed comparison; a
     /// reset closes what is open `interrupted`; and an export is a bundle whose
     /// header hashes its record lines.
+    fn kl_event(id: &str, values: &[i64], initial: bool, next: &[&str], out: &[i64]) -> Value {
+        let mut e = json!({
+            "id": id,
+            "elements": values.iter().map(|v| json!({ "value": v, "threshold": 0.5 })).collect::<Vec<_>>(),
+            "isInitial": initial,
+        });
+        if !next.is_empty() {
+            e["nextEventIds"] = json!(next);
+        }
+        if !out.is_empty() {
+            e["outputEvents"] = json!([{ "id": format!("{id}-out"), "vector": out }]);
+        }
+        e
+    }
+
+    fn kl_machine(name: &str, input: (i64, i64), output: (i64, i64), events: Vec<Value>) -> Value {
+        json!({ "version": "1.0.0", "machine": {
+            "name": name, "description": "kline test", "arbiterRule": "PASSTHROUGH", "matchAlgorithm": "gte",
+            "perceptualMapping": { "input": { "offset": input.0, "length": input.1 },
+                                   "output": { "offset": output.0, "length": output.1 } },
+            "sequences": [{ "id": "seq", "name": "seq", "events": events }],
+        }})
+    }
+
+    async fn kl_drive(app: &Router, steps: &[&[(usize, f64)]]) {
+        for cells in steps {
+            let (_, config) = send(app, "GET", "/api/config", None).await;
+            let width = config["eventDimension"].as_u64().unwrap() as usize;
+            let mut v = vec![0.0; width];
+            for (i, x) in cells.iter() {
+                v[*i] = *x;
+            }
+            let (status, body) =
+                send(app, "POST", "/api/perceive", Some(json!({ "vector": v }))).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+    }
+
+    async fn kl_records(app: &Router) -> Vec<Value> {
+        let (_, body) = send(app, "GET", "/api/klines?limit=1000", None).await;
+        body["klines"].as_array().cloned().unwrap_or_default()
+    }
+
+    fn kl_find<'a>(
+        recs: &'a [Value],
+        machine: &str,
+        key: &str,
+        value: &str,
+        open_step: i64,
+    ) -> Option<&'a Value> {
+        recs.iter().find(|r| {
+            r["focal"]["machine"] == machine
+                && (if key == "reason" {
+                    &r["open"]["reason"]
+                } else {
+                    &r["outcome"]
+                }) == value
+                && r["open"]["step"] == open_step
+        })
+    }
+
+    fn kl_word(r: &Value) -> Vec<String> {
+        r["path"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| {
+                let rep = p["repeat"].as_i64().unwrap_or(0);
+                let run = if rep > 0 {
+                    format!("x{}", rep + 1)
+                } else {
+                    String::new()
+                };
+                format!("{}@{}{run}", p["event"].as_str().unwrap(), p["step"])
+            })
+            .collect()
+    }
+
+    /// SURFACE_SPEC "Windows", phase 1, the cases C++ `tests/kline_tests.cpp`
+    /// covers (RealityEngine_CI#911).
+    #[tokio::test]
+    async fn kline_windows_phase_one() {
+        let app = app(Engine::new(32));
+        let on = |app: &Router, name: &'static str, value: Value| {
+            let app = app.clone();
+            async move {
+                let (status, body) = send(
+                    &app,
+                    "PUT",
+                    &format!("/api/engine/config/{name}"),
+                    Some(json!({ "value": value })),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{name}: {body}");
+            }
+        };
+        for m in [kl_machine(
+            "Loop",
+            (0, 2),
+            (2, 1),
+            vec![
+                kl_event("a", &[1, 1], true, &["b", "c"], &[]),
+                kl_event("b", &[1, 0], false, &["b", "a"], &[]),
+                kl_event("c", &[0, 1], false, &[], &[1]),
+            ],
+        )] {
+            let (status, body) = send(&app, "POST", "/api/machines", Some(m)).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+        on(&app, "klineCapture", json!(true)).await;
+        // The loop: a b b a c, one K-line, a re-entry into its initial event.
+        kl_drive(
+            &app,
+            &[
+                &[(0, 1.0), (1, 1.0)],
+                &[(0, 1.0)],
+                &[(0, 1.0)],
+                &[(0, 1.0), (1, 1.0)],
+                &[(1, 1.0)],
+            ],
+        )
+        .await;
+        let recs = kl_records(&app).await;
+        let c = kl_find(&recs, "Loop", "outcome", "completed", 0).expect("the loop completes");
+        assert_eq!(c["format"], "re-kline/2");
+        assert_eq!(kl_word(c), ["a@0", "b@1x2", "a@3", "c@4"]);
+        assert_eq!(c["chain"], c["id"]);
+        assert_eq!(c["window"], json!({ "maxSpan": 256, "quietSteps": null }));
+        assert!(c["interest"]["rest"].is_null());
+        assert_eq!(recs.len(), 1, "no other K-line: {recs:?}");
+
+        // A path longer than klineMaxSpan, the span changed mid-drive.
+        let app = app_with_machines(vec![kl_machine(
+            "Long",
+            (0, 2),
+            (2, 1),
+            vec![
+                kl_event("l1", &[1, 1], true, &["l2"], &[]),
+                kl_event("l2", &[1, 0], false, &["l3"], &[]),
+                kl_event("l3", &[0, 1], false, &["l4"], &[]),
+                kl_event("l4", &[1, 0], false, &["l5"], &[]),
+                kl_event("l5", &[0, 1], false, &["l6"], &[]),
+                kl_event("l6", &[0, 0], false, &[], &[1]),
+            ],
+        )])
+        .await;
+        on(&app, "klineCapture", json!(true)).await;
+        on(&app, "klineMaxSpan", json!(3)).await;
+        kl_drive(&app, &[&[(0, 1.0), (1, 1.0)]]).await;
+        on(&app, "klineMaxSpan", json!(100)).await;
+        kl_drive(
+            &app,
+            &[&[(0, 1.0)], &[(1, 1.0)], &[(0, 1.0)], &[(1, 1.0)], &[]],
+        )
+        .await;
+        let recs = kl_records(&app).await;
+        let w = kl_find(&recs, "Long", "outcome", "windowed", 0).expect("windowed");
+        let c = kl_find(&recs, "Long", "reason", "continuation", 3).expect("continuation");
+        assert_eq!(w["close"]["step"], json!(2));
+        assert_eq!(w["window"]["maxSpan"], json!(3));
+        assert_eq!(c["outcome"], "completed");
+        assert_eq!(c["continues"], w["id"]);
+        assert_eq!(c["chain"], w["chain"]);
+        assert_eq!(c["activeBefore"], w["activeAfter"]);
+        assert_eq!(c["window"]["maxSpan"], json!(100));
+        assert_eq!(c["interest"]["rest"], json!(2));
+
+        // Capture turned on mid-drive opens an entry for the path in flight.
+        on(&app, "klineCapture", json!(false)).await;
+        kl_drive(&app, &[&[(0, 1.0), (1, 1.0)], &[(0, 1.0)]]).await;
+        on(&app, "klineCapture", json!(true)).await;
+        kl_drive(&app, &[&[(1, 1.0)], &[(0, 1.0)], &[(1, 1.0)], &[]]).await;
+        let recs = kl_records(&app).await;
+        let e = recs
+            .iter()
+            .find(|r| {
+                r["focal"]["machine"] == "Long"
+                    && r["open"]["reason"] == "entry"
+                    && r["path"][0]["event"] == "l3"
+            })
+            .expect("an entry K-line");
+        assert_eq!(e["outcome"], "completed", "{e}");
+
+        // Chains: RS1 feeds RS2; RS2 feeds back into RS1.
+        let app = app_with_machines(vec![
+            kl_machine(
+                "RS1",
+                (0, 2),
+                (2, 1),
+                vec![
+                    kl_event("a", &[1, 0], true, &["b"], &[]),
+                    kl_event("b", &[1, 0], false, &["b", "c"], &[1]),
+                    kl_event("c", &[0, 1], false, &[], &[0]),
+                ],
+            ),
+            kl_machine(
+                "RS2",
+                (2, 1),
+                (1, 1),
+                vec![
+                    kl_event("a2", &[1], true, &["b2"], &[]),
+                    kl_event("b2", &[1], false, &[], &[1]),
+                ],
+            ),
+        ])
+        .await;
+        on(&app, "klineCapture", json!(true)).await;
+        kl_drive(
+            &app,
+            &[
+                &[(0, 1.0)],
+                &[(0, 1.0)],
+                &[(0, 1.0), (2, 1.0)],
+                &[(0, 1.0), (2, 1.0)],
+                &[(0, 1.0), (2, 1.0)],
+                &[(0, 1.0), (2, 1.0)],
+                &[(1, 1.0)],
+            ],
+        )
+        .await;
+        let recs = kl_records(&app).await;
+        let x = kl_find(&recs, "RS1", "outcome", "fed-back", 0).expect("RS1 fed-back");
+        let y = kl_find(&recs, "RS2", "outcome", "completed", 2).expect("RS2 completes");
+        let z = kl_find(&recs, "RS1", "reason", "feedback", 5).expect("a feedback K-line");
+        assert_eq!(x["close"]["step"], json!(4));
+        assert_eq!(y["chain"], x["id"]);
+        assert_eq!(y["fedBy"], json!([x["id"]]));
+        assert_eq!(z["outcome"], "completed");
+        assert_eq!(z["continues"], x["id"]);
+        assert_eq!(z["chain"], z["id"]);
+        assert_eq!(z["fedBy"], json!([y["id"]]));
+
+        // Self-feed: one member, one run.
+        let app = app_with_machines(vec![kl_machine(
+            "Self",
+            (0, 2),
+            (1, 1),
+            vec![
+                kl_event("s1", &[1, 0], true, &["s2"], &[]),
+                kl_event("s2", &[1, 1], false, &["s2", "s3"], &[1]),
+                kl_event("s3", &[0, 0], false, &[], &[0]),
+            ],
+        )])
+        .await;
+        on(&app, "klineCapture", json!(true)).await;
+        kl_drive(
+            &app,
+            &[
+                &[(0, 1.0)],
+                &[(0, 1.0), (1, 1.0)],
+                &[(0, 1.0), (1, 1.0)],
+                &[(0, 1.0), (1, 1.0)],
+                &[],
+            ],
+        )
+        .await;
+        let recs = kl_records(&app).await;
+        let s = kl_find(&recs, "Self", "outcome", "completed", 0).expect("self-feed completes");
+        assert_eq!(kl_word(s), ["s1@0", "s2@1x3", "s3@4"]);
+        assert_eq!(s["fedBy"], json!([]));
+        assert_eq!(recs.len(), 1);
+
+        // CESs that are not disjoint: 422, nothing interned.
+        let bad = json!({ "version": "1.0.0", "machine": {
+            "name": "ND", "perceptualMapping": { "input": { "offset": 0, "length": 1 }, "output": { "offset": 1, "length": 1 } },
+            "sequences": [
+                { "id": "one", "events": [kl_event("x", &[1], true, &["y"], &[])] },
+                { "id": "two", "events": [kl_event("y", &[1], true, &[], &[1])] },
+            ],
+        }});
+        let (status, body) = send(&app, "POST", "/api/machines", Some(bad)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(
+            body,
+            json!({ "error": "CESs are not disjoint", "machine": "ND", "events": ["y"] })
+        );
+    }
+
+    async fn app_with_machines(machines: Vec<Value>) -> Router {
+        let app = app(Engine::new(32));
+        for m in machines {
+            let (status, body) = send(&app, "POST", "/api/machines", Some(m)).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+        app
+    }
+
     #[tokio::test]
     async fn klines_are_captured_at_their_boundaries() {
         let (app, _) = loaded_app();
@@ -3217,8 +3598,19 @@ mod tests {
         push(0.0).await; // `finish` matches: completed
         let (_, body) = send(&app, "GET", "/api/klines", None).await;
         let klines = body["klines"].as_array().unwrap();
-        assert_eq!(klines.len(), 1, "{body}");
-        let k = &klines[0];
+        // Capture started with `finish` still active from the uncaptured drive
+        // and no K-line holding it: an `entry` opens and is abandoned when
+        // `start`'s value fails it (SURFACE_SPEC "Windows", openings).
+        assert_eq!(klines.len(), 2, "{body}");
+        assert_eq!(
+            (
+                klines[0]["open"]["reason"].clone(),
+                klines[0]["outcome"].clone()
+            ),
+            (json!("entry"), json!("abandoned")),
+            "{body}"
+        );
+        let k = &klines[1];
         assert_eq!(k["outcome"], "completed");
         assert_eq!(
             k["focal"],
@@ -3241,7 +3633,13 @@ mod tests {
         // refuses: abandoned, with the comparison that failed.
         push(1.0).await;
         push(0.5).await;
-        let (_, body) = send(&app, "GET", "/api/klines?outcome=abandoned", None).await;
+        let (_, body) = send(
+            &app,
+            "GET",
+            "/api/klines?outcome=abandoned&openReason=departure",
+            None,
+        )
+        .await;
         let abandoned = &body["klines"][0];
         assert_eq!(
             abandoned["difference"]["expected"],
@@ -3262,8 +3660,10 @@ mod tests {
         let (_, stats) = send(&app, "GET", "/api/klines/stats", None).await;
         assert_eq!(
             stats["byOutcome"],
-            json!({ "abandoned": 1, "completed": 1, "interrupted": 1 })
+            json!({ "abandoned": 2, "completed": 1, "interrupted": 1 })
         );
+        assert_eq!(stats["byOpenReason"], json!({ "departure": 3, "entry": 1 }));
+        assert_eq!(stats["byKind"], json!({ "episode": 4 }));
 
         let request = Request::builder()
             .method("POST")
@@ -3276,7 +3676,8 @@ mod tests {
         let text = String::from_utf8(bytes.to_vec()).unwrap();
         let (header, records) = text.split_once('\n').unwrap();
         let header: Value = serde_json::from_str(header).unwrap();
-        assert_eq!(header["format"], "re-kline-bundle/1");
+        assert_eq!(header["format"], "re-kline-bundle/2");
+        assert_eq!(header["controls"]["klineMaxSpan"], json!(256));
         assert_eq!(
             header["sha256"],
             json!(kline::sha256_hex(records.as_bytes()))
