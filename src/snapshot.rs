@@ -878,10 +878,13 @@ impl Engine {
                 to,
             );
         }
-        if self.klines.controls.capture
-            && let Err(e) = self.klines.on_reset()
-        {
-            crate::kline_failed(&mut self.klines, &e);
+        if self.klines.controls.capture {
+            match self.klines.on_reset() {
+                // A restore is a reset for capture; the paths it restored in
+                // flight open `entry` K-lines (SURFACE_SPEC "Windows").
+                Ok(()) => self.klines.set_baseline(&self.machines),
+                Err(e) => crate::kline_failed(&mut self.klines, &e),
+            }
         }
         Ok(())
     }
