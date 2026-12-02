@@ -295,7 +295,7 @@
       "status": "implemented"
     },
     "RE GET /api/machines/json/list": {
-      "notes": "the on-disk corpus with relFile and semantics; name, description, version, metadata and sequenceCount follow C++/LSP provisionally (the engines split 2-1): RealityEngine_CI#677",
+      "notes": "a catalog of files: filename, relFile and the semantics fields by path key; the other five keys removed on every runtime (owner ruling 2026-12-02, RealityEngine_CI#677 option C)",
       "status": "implemented"
     },
     "RE GET /api/metrics": {
