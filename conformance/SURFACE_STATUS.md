@@ -105,7 +105,7 @@ Specification: `jateeter/RealityEngine_CI` `SURFACE_SPEC.md` at `1b05c2f916a9`.
 | POST | `/api/machines/:id/whatif` | implemented |  | #13 slice 2: identical to C++ on the regression corpus (minted ids and timestamps aside) |
 | POST | `/api/machines/:id/whatif-universal` | implemented |  | #13 slice 2: identical to C++ on the regression corpus (minted ids and timestamps aside) |
 | POST | `/api/machines/process-universal/all` | implemented |  | #13 slice 2: identical to C++ on the regression corpus (minted ids and timestamps aside) |
-| GET | `/api/machines/json/list` | implemented |  | the on-disk corpus with relFile and semantics; name, description, version, metadata and sequenceCount follow C++/LSP provisionally (the engines split 2-1): RealityEngine_CI#677 |
+| GET | `/api/machines/json/list` | implemented |  | a catalog of files: filename, relFile and the semantics fields by path key; the other five keys removed on every runtime (owner ruling 2026-12-02, RealityEngine_CI#677 option C) |
 | GET | `/api/machines/json/:name` | implemented |  |  |
 | POST | `/api/machines/json/import` | implemented |  | #13 slice 2: identical to C++ on the regression corpus (minted ids and timestamps aside) |
 | GET | `/api/machines/:id/export` | implemented |  | #13 slice 1: identical to C++ on the regression corpus (load-time output timestamps aside), fresh, after 20 steps and after a reset; regression-export-parity.py passes jointly with C++ |

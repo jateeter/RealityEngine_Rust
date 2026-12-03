@@ -1143,12 +1143,11 @@ impl Engine {
     /// `GET /api/machines/json/list`: the corpus as it lies on disk, recursively,
     /// never the resident machines (that is `GET /api/machines`).
     ///
-    /// The keys are the three engines'. For `name`, `description`, `version`,
-    /// `metadata` and `sequenceCount` this follows C++ and LSP (the file stem
-    /// and fixed placeholders); Scala reads them from the file. That split is
-    /// RealityEngine_CI#677, and this follows C++ provisionally. No consumer
-    /// reads those five; `relFile` is what the corpus-addressing contract and
-    /// the OpenClaw corpus check read.
+    /// A catalog of files, never opened (SURFACE_SPEC "The corpus file
+    /// catalog"; owner ruling 2026-12-02, RealityEngine_CI#677 option C):
+    /// `filename`, `relFile` and, where the semantics manifest has the file,
+    /// `semanticsIri`/`semanticsHash` by path key. `name`, `description`,
+    /// `version`, `metadata` and `sequenceCount` are gone from every runtime.
     fn machine_catalog(&self) -> Result<Vec<Value>, EngineError> {
         let Some(directory) = self.machines_dir.as_deref().filter(|d| d.exists()) else {
             return Ok(Vec::new());
@@ -1166,15 +1165,9 @@ impl Engine {
                     .ok()?
                     .to_str()?
                     .replace('\\', "/");
-                let stem = path.file_stem()?.to_str()?;
                 let mut row = json!({
                     "filename": path.file_name()?.to_str()?,
                     "relFile": rel_file,
-                    "name": stem,
-                    "description": "",
-                    "version": "1.0.0",
-                    "metadata": {},
-                    "sequenceCount": 0,
                 });
                 // Manifest keys are "<domain>/<stem>": domains/<d>/X.json is d/X, else core/X.
                 let key = rel_file
@@ -5434,9 +5427,18 @@ mod tests {
             .find(|r| r["filename"] == "EGX_Test-One.json")
             .unwrap();
         assert_eq!(nested["relFile"], "domains/energy/EGX_Test-One.json");
-        assert_eq!(nested["name"], "EGX_Test-One");
-        assert_eq!(nested["version"], "1.0.0");
-        assert_eq!(nested["sequenceCount"], 0);
+        let mut keys: Vec<&str> = nested
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["filename", "relFile", "semanticsHash", "semanticsIri"],
+            "a catalog of files: nothing read from inside them (RealityEngine_CI#677)"
+        );
         assert_eq!(
             nested["semanticsIri"],
             "https://realityengine.example.org/machines/energy/EGX_Test-One#machine"
