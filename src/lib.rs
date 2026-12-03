@@ -3095,6 +3095,20 @@ mod tests {
         let second = engine.process_machine(&machine_id, &[0.0]).unwrap();
         assert_eq!(second["machineOutput"]["vector"][0], 1.0);
         assert_eq!(second["mergedOutput"][0], 1.0);
+
+        // The pick's metadata is exactly these three keys, as C++ and LSP emit
+        // it (owner ruling on RealityEngine_Scala#248, 2026-12-03;
+        // SURFACE_SPEC "A combined machine output reports both where it came
+        // from and what it is"). The machine-output parity stage compares it
+        // field by field.
+        let mut keys: Vec<&str> = second["machineOutput"]["metadata"]
+            .as_object()
+            .expect("pick metadata is an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["arbiter", "combinedFrom", "sources"]);
     }
 
     #[test]
