@@ -284,6 +284,8 @@ impl Engine {
             declared_digest(live),
             declared_digest(&next),
         );
+        // The same notification cell as the live machine: the name is unchanged.
+        self.add_notification(&mut next);
         let held = self.prepared.entry(id).or_default();
         if !held.iter().any(|(d, _)| *d == digest) {
             held.push((digest.clone(), next));

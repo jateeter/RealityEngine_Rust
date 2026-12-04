@@ -339,6 +339,11 @@ pub struct Engine {
     /// Re-deployment (#972): the swaps the next committed step reports, and
     /// (step, swaps) for the step that reports them.
     pub(crate) pending_redeployed: Vec<Value>,
+    /// Each machine's notification cell (#972): the band (offset, length)
+    /// and the cells by machine name, from the corpus allocation; None
+    /// without one.
+    pub(crate) notification_band: Option<(usize, usize)>,
+    pub(crate) notification_cells: BTreeMap<String, usize>,
     /// Prepared forms by machine id, (digest, machine), in arrival order.
     pub(crate) prepared: BTreeMap<String, Vec<(String, Machine)>>,
     pub(crate) redeployed_at: (i64, Vec<Value>),
@@ -1176,7 +1181,113 @@ impl Engine {
 
     /// Makes `machine` resident under its own id, replacing any machine
     /// holding it, and widens the space to its mapping.
+    /// Reads `<machines dir>/../domains/mutation-bus-allocation.json`, each
+    /// machine's notification cell (SURFACE_SPEC "Re-deployment", #972).
+    fn load_notification_allocation(&mut self, directory: &FsPath) {
+        let file = directory
+            .join("..")
+            .join("domains")
+            .join("mutation-bus-allocation.json");
+        let Ok(raw) = fs::read_to_string(&file) else {
+            return;
+        };
+        let Ok(alloc) = serde_json::from_str::<Value>(&raw) else {
+            eprintln!("Reality Engine notification cells — allocation unreadable, none added");
+            return;
+        };
+        let (Some(offset), Some(length)) = (
+            alloc["band"]["offset"].as_u64(),
+            alloc["band"]["length"].as_u64(),
+        ) else {
+            return;
+        };
+        self.notification_band = Some((offset as usize, length as usize));
+        for (name, cell) in alloc["cells"].as_object().into_iter().flatten() {
+            if let Some(cell) = cell.as_u64() {
+                self.notification_cells.insert(name.clone(), cell as usize);
+            }
+        }
+        eprintln!(
+            "Reality Engine notification cells — {} allocated",
+            self.notification_cells.len()
+        );
+    }
+
+    /// Adds the machine's notification edge and its clearer CES, R = a -> !a,
+    /// from the corpus allocation (owner, 2026-12-04; #972). A machine that
+    /// declares its own notification edge, or a clone, gets nothing. Never in
+    /// the declared form.
+    pub(crate) fn add_notification(&mut self, machine: &mut Machine) {
+        let Some((offset, length)) = self.notification_band else {
+            return;
+        };
+        if machine.clone_of.is_some() || !machine.notification_bus.is_empty() {
+            return;
+        }
+        let cell = match self.notification_cells.get(&machine.name) {
+            Some(cell) => *cell,
+            None => {
+                let used: std::collections::BTreeSet<usize> =
+                    self.notification_cells.values().copied().collect();
+                let Some(free) = (offset..offset + length).find(|c| !used.contains(c)) else {
+                    return;
+                };
+                self.notification_cells.insert(machine.name.clone(), free);
+                free
+            }
+        };
+        let bus = format!("mutation/{}", machine.name);
+        machine.buses.insert(bus.clone(), ((cell, 1), (cell, 1)));
+        machine.notification_bus = bus.clone();
+        let region = json!({ "offset": cell, "length": 1 });
+        let edge = json!({ "id": bus, "type": "mutation-bus", "role": "notification",
+            "busInputRegion": region, "busOutputRegion": region, "synthesized": true });
+        if !machine.raw["metadata"].is_object() {
+            machine.raw["metadata"] = json!({});
+        }
+        let mut ics = machine.raw["metadata"]["interconnections"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        ics.push(edge);
+        machine.raw["metadata"]["interconnections"] = json!(ics);
+        let event = Event {
+            id: "mutation-notify-a".to_owned(),
+            initial: true,
+            active: true,
+            elements: vec![Element {
+                value: 1.0,
+                comparator: String::new(),
+                threshold: Some(0.5),
+            }],
+            outputs: vec![Output {
+                id: "mutation-notify-not-a".to_owned(),
+                vector: vec![0.0],
+                metadata: json!({}),
+                timestamp: now_ms(),
+            }],
+            next_ids: Vec::new(),
+            metadata: json!({}),
+            was_just_matched: false,
+            predecessor_chain: Vec::new(),
+        };
+        machine.sequences.insert(
+            "mutation-notify-clear".to_owned(),
+            Sequence {
+                id: "mutation-notify-clear".to_owned(),
+                name: "R = a -> !a".to_owned(),
+                metadata: json!({ "synthesized": true }),
+                schema_version: String::new(),
+                events: BTreeMap::from([(event.id.clone(), event)]),
+                deprecated_at: String::new(),
+                replaced_by: String::new(),
+                bus,
+            },
+        );
+    }
+
     fn admit(&mut self, mut machine: Machine) {
+        self.add_notification(&mut machine);
         machine.raw["id"] = json!(machine.id);
         let mapping = machine.raw.get("perceptualMapping");
         if let Some(mapping) = mapping {
@@ -1206,6 +1317,7 @@ impl Engine {
             return Ok(0);
         }
         self.machines_dir = Some(directory.to_path_buf());
+        self.load_notification_allocation(directory);
 
         let mut paths = Vec::new();
         collect_json_files(directory, &mut paths)?;
