@@ -35,6 +35,7 @@ mod mqtt;
 mod mutation;
 mod push;
 mod sources;
+mod starter;
 mod streams;
 
 /// The auto-push interval C++ reports before any `POST /api/auto/start`.
@@ -322,9 +323,19 @@ async fn state(State(pe): State<SharedPe>) -> Answer {
 
 async fn config(State(pe): State<SharedPe>, body: Bytes) -> Answer {
     let body = body_of(&body)?;
+    // The frame starter (#972), applied first and outside the lock: its self
+    // check asks the RE for its instance. A refusal changes nothing.
+    if !body["frameStarter"].is_null() || !body["frameOracle"].is_null() {
+        starter::set(&body["frameStarter"], &body["frameOracle"])
+            .await
+            .map_err(error_response)?;
+    }
     let mut state = write(&pe)?;
-    let answer = state.configure(&body).map_err(error_response)?;
+    let mut answer = state.configure(&body).map_err(error_response)?;
     state.broadcast_state();
+    let (role, oracle) = starter::config();
+    answer["frameStarter"] = json!(role);
+    answer["frameOracle"] = oracle;
     Ok(Json(answer))
 }
 
@@ -360,6 +371,8 @@ fn router(pe: SharedPe) -> Router {
         .route("/api/signals", post(sources::signal))
         .route("/api/machines", get(sources::machines))
         .route("/api/machines/{id}/mutation", post(mutation::accept))
+        .route("/api/frames/started", get(starter::started))
+        .route("/api/frames/requests", post(starter::requests))
         .route("/api/push", post(push::push_route))
         .route("/api/push/{id}", get(push::job))
         .route("/api/auto/start", post(push::auto_start))
@@ -501,6 +514,24 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("perception-engine: boot bootstrap {summary}");
     }
     mqtt::start_from_environment(&pe);
+    // The frame starter's RE and its role at boot (PE_FRAME_STARTER,
+    // PE_FRAME_ORACLE); off unless configured (#972).
+    starter::set_re_url(&re_url);
+    if let Ok(role) = std::env::var("PE_FRAME_STARTER")
+        && !role.is_empty()
+    {
+        let oracle = std::env::var("PE_FRAME_ORACLE")
+            .ok()
+            .filter(|o| !o.is_empty())
+            .map_or(Value::Null, Value::String);
+        if let Err(e) = starter::set(&json!(role), &oracle).await {
+            eprintln!(
+                "frame starter: PE_FRAME_STARTER={role} refused: {}",
+                e.message
+            );
+        }
+    }
+
     // Lane TLS (RealityEngine_CI#668, #72): RE_TLS_CERT set means TLS 1.3 on
     // this port with no plaintext listener. The PE has device routes, so the
     // handshake requests a certificate and verifies any presented, and every
