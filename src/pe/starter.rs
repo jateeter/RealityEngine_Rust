@@ -1,0 +1,480 @@
+//! The frame starter (RealityEngine_CI SURFACE_SPEC "Frame starter";
+//! CONTINUATIONS_APPROVAL_CHAIN "Frames started by a Perception Engine";
+//! #972, C2/C4).
+//!
+//! The PE instigates and the lifecycle governs. After each push, off the push
+//! path and in step order, the starter opens a frame per opened K-line
+//! (`POST {lifecycle}/klines/frames`, keyed by `re-frame-key/1`), records a
+//! governed firing (resuming k0 at the frame's first), and closes the frame at
+//! the K-line's close. `self` holds its instance's sole-use key, `oracle` the
+//! shared key; a `delegate` holds none and sends the same facts to its
+//! oracle's PE, which records a concurrence or a divergence. A sandbox replica
+//! (`PE_SANDBOX=1`) accepts only `off`. As the voters.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Mutex, OnceLock};
+
+use super::dispatch::path_segment;
+use super::*;
+
+const COUNTS: [&str; 7] = [
+    "started",
+    "resumed",
+    "closed",
+    "concurrences",
+    "divergences",
+    "undelivered",
+    "errors",
+];
+
+#[derive(Default)]
+struct State {
+    role: String,
+    oracle: String,
+    re_url: String,
+    re_instance: String,
+    sender: Option<tokio::sync::mpsc::UnboundedSender<Value>>,
+    /// kline id -> frame id (this PE's)
+    kline_frames: BTreeMap<String, String>,
+    /// shared key -> frame id (an oracle's)
+    key_frames: BTreeMap<String, String>,
+    /// machine name -> id, from the RE
+    machine_ids: BTreeMap<String, String>,
+    /// delegate requests for keys not opened yet
+    pending: Vec<Value>,
+    last: VecDeque<Value>,
+    counts: BTreeMap<&'static str, u64>,
+}
+
+fn state() -> &'static Mutex<State> {
+    static STATE: OnceLock<Mutex<State>> = OnceLock::new();
+    STATE.get_or_init(|| {
+        Mutex::new(State {
+            role: "off".to_owned(),
+            ..State::default()
+        })
+    })
+}
+
+fn with<T>(f: impl FnOnce(&mut State) -> T) -> T {
+    let mut guard = state()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    f(&mut guard)
+}
+
+fn count(name: &'static str) {
+    with(|s| *s.counts.entry(name).or_default() += 1);
+}
+
+fn secrets_dir() -> std::path::PathBuf {
+    match std::env::var("RE_SECRETS_DIR") {
+        Ok(d) if !d.is_empty() => std::path::PathBuf::from(d).join("RealityEngine_CI"),
+        _ => std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".to_owned()))
+            .join(".reality-engine/secrets/RealityEngine_CI"),
+    }
+}
+
+fn read_key(name: &str) -> String {
+    std::fs::read_to_string(secrets_dir().join(name))
+        .ok()
+        .and_then(|s| s.lines().next().map(|l| l.trim().to_owned()))
+        .unwrap_or_default()
+}
+
+/// `LIFECYCLE_URL`, else the address `startUniverse.sh --assets` writes beside
+/// the keys (`lifecycle-starter.url`), read at use: the stack starts after the PEs.
+fn lifecycle_url() -> String {
+    let url = match std::env::var("LIFECYCLE_URL") {
+        Ok(v) if !v.is_empty() => v,
+        _ => read_key("lifecycle-starter.url"),
+    };
+    url.trim_end_matches('/').to_owned()
+}
+
+fn frame_key(fingerprint: &str, machine: &str, sequence: &str, step: i64, reason: &str) -> String {
+    crate::kline::sha256_hex(
+        format!("re-frame-key/1\n{fingerprint}\n{machine}\n{sequence}\n{step}\n{reason}\n")
+            .as_bytes(),
+    )
+}
+
+async fn send(method: axum::http::Method, url: &str, body: Option<&Value>, key: &str) -> Value {
+    let headers: Vec<(&str, String)> = if key.is_empty() {
+        vec![]
+    } else {
+        vec![("Authorization", format!("Bearer {key}"))]
+    };
+    match client::request(method, url, &headers, body.map(Value::to_string)).await {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        Err(_) => Value::Null,
+    }
+}
+
+async fn lifecycle(path: &str, body: Value, key: &str) -> Value {
+    send(
+        axum::http::Method::POST,
+        &format!("{}{path}", lifecycle_url()),
+        Some(&body),
+        key,
+    )
+    .await
+}
+
+/// The RE's instance UUID: the K-lines' instance, which a sole-use key is bound to.
+async fn re_instance() -> String {
+    let (known, re_url) = with(|s| (s.re_instance.clone(), s.re_url.clone()));
+    if !known.is_empty() {
+        return known;
+    }
+    let clock = send(
+        axum::http::Method::GET,
+        &format!("{re_url}/api/engine/clock"),
+        None,
+        "",
+    )
+    .await;
+    let id = clock["instance"].as_str().unwrap_or_default().to_owned();
+    with(|s| s.re_instance = id.clone());
+    id
+}
+
+/// The RE the starter asks for its instance and its machines' ids.
+pub(crate) fn set_re_url(re_url: &str) {
+    with(|s| s.re_url = re_url.trim_end_matches('/').to_owned());
+}
+
+/// Validates and applies a `frameStarter` / `frameOracle` change (PATCH
+/// /api/config and `PE_FRAME_STARTER`); a refusal changes nothing.
+pub(crate) async fn set(starter: &Value, oracle: &Value) -> Result<(), EngineError> {
+    let (current_role, current_oracle) = with(|s| (s.role.clone(), s.oracle.clone()));
+    let role = match starter {
+        Value::Null => current_role,
+        Value::String(r) => r.clone(),
+        _ => return Err(EngineError::bad_request("frameStarter requires a string")),
+    };
+    let oracle_id = match oracle.as_str() {
+        Some(o) => o.to_owned(),
+        None if role == "delegate" => current_oracle,
+        None => String::new(),
+    };
+    let conflict = |message: &str| EngineError {
+        status: StatusCode::CONFLICT,
+        message: message.to_owned(),
+    };
+    if !["off", "self", "oracle", "delegate"].contains(&role.as_str()) {
+        return Err(EngineError::bad_request(
+            "frameStarter must be off, self, oracle or delegate",
+        ));
+    }
+    if matches!(std::env::var("PE_SANDBOX").as_deref(), Ok("1") | Ok("true")) && role != "off" {
+        return Err(conflict("a sandbox replica starts no frames"));
+    }
+    if role == "delegate" && oracle_id.is_empty() {
+        return Err(conflict("a delegate needs frameOracle"));
+    }
+    if role == "oracle" && read_key("lifecycle-starter-shared.token").is_empty() {
+        return Err(conflict("frameStarter oracle requires its key"));
+    }
+    if role == "self" {
+        let id = re_instance().await;
+        if id.is_empty() || read_key(&format!("lifecycle-starter-{id}.token")).is_empty() {
+            return Err(conflict("frameStarter self requires its key"));
+        }
+    }
+    with(|s| {
+        s.oracle = if role == "delegate" {
+            oracle_id
+        } else {
+            String::new()
+        };
+        if role != "off" && s.sender.is_none() {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+            s.sender = Some(tx);
+            tokio::spawn(async move {
+                while let Some(step) = rx.recv().await {
+                    run_step(step).await;
+                }
+            });
+        }
+        s.role = role;
+    });
+    Ok(())
+}
+
+/// `frameStarter` and `frameOracle`, the values in force.
+pub(crate) fn config() -> (String, Value) {
+    with(|s| {
+        let oracle = if s.oracle.is_empty() {
+            Value::Null
+        } else {
+            json!(s.oracle)
+        };
+        (s.role.clone(), oracle)
+    })
+}
+
+/// The step's K-line facts, queued for the starter (#972).
+pub(crate) fn enqueue(step: &Value) {
+    with(|s| {
+        if s.role == "off" {
+            return;
+        }
+        if let Some(tx) = &s.sender {
+            let _ = tx.send(json!({
+                "stepNumber": step["stepNumber"], "corpus": step["corpus"],
+                "klines": step["klines"], "mergeBatch": step["mergeBatch"],
+            }));
+        }
+    });
+}
+
+async fn machine_id(name: &str) -> String {
+    let (known, re_url) = with(|s| (s.machine_ids.get(name).cloned(), s.re_url.clone()));
+    if let Some(id) = known {
+        return id;
+    }
+    let prepared = send(
+        axum::http::Method::GET,
+        &format!("{re_url}/api/machines/{}/prepared", path_segment(name)),
+        None,
+        "",
+    )
+    .await;
+    let id = prepared["id"].as_str().unwrap_or_default().to_owned();
+    if !id.is_empty() {
+        with(|s| s.machine_ids.insert(name.to_owned(), id.clone()));
+    }
+    id
+}
+
+async fn run_step(step: Value) {
+    let (role, oracle_id) = with(|s| (s.role.clone(), s.oracle.clone()));
+    let klines = &step["klines"];
+    if role == "off" || !klines.is_object() {
+        return;
+    }
+    let instance = re_instance().await;
+    let fingerprint = step["corpus"]["fingerprint"].as_str().unwrap_or_default();
+    let key = match role.as_str() {
+        "oracle" => read_key("lifecycle-starter-shared.token"),
+        "self" => read_key(&format!("lifecycle-starter-{instance}.token")),
+        _ => String::new(),
+    };
+    let n = step["stepNumber"].as_i64().unwrap_or(0);
+    for o in klines["opened"].as_array().into_iter().flatten() {
+        let machine = o["focal"]["machine"].as_str().unwrap_or_default();
+        let sequence = o["focal"]["sequence"].as_str().unwrap_or_default();
+        let reason = o["open"]["reason"].as_str().unwrap_or("departure");
+        let fk = frame_key(
+            fingerprint,
+            machine,
+            sequence,
+            o["open"]["step"].as_i64().unwrap_or(0),
+            reason,
+        );
+        let id = o["id"].as_str().unwrap_or_default().to_owned();
+        if role == "delegate" {
+            delegate("opened", &fk, &id, n, &oracle_id).await;
+            continue;
+        }
+        let kline = json!({
+            "id": id, "instance": instance,
+            "focal": { "machine": machine, "machineId": machine_id(machine).await, "sequence": sequence },
+            "open": o["open"], "chain": o["chain"], "continues": o["continues"], "fedBy": o["fedBy"],
+        });
+        let f = lifecycle(
+            "/klines/frames",
+            json!({ "key": fk, "kline": kline, "corpus": step["corpus"] }),
+            &key,
+        )
+        .await;
+        with(|s| match f["frameId"].as_str() {
+            Some(fid) => {
+                s.kline_frames.insert(id.clone(), fid.to_owned());
+                if role == "oracle" {
+                    s.key_frames.insert(fk.clone(), fid.to_owned());
+                }
+                *s.counts.entry("started").or_default() += 1;
+                s.last
+                    .push_back(json!({ "kline": id, "key": fk, "frameId": fid, "step": n }));
+                while s.last.len() > 64 {
+                    s.last.pop_front();
+                }
+            }
+            None => *s.counts.entry("errors").or_default() += 1,
+        });
+    }
+    if role == "oracle" {
+        settle_pending().await;
+    }
+    // A governed firing: each K-line that asserted it.
+    for op in step["mergeBatch"].as_array().into_iter().flatten() {
+        if !op["governance"].is_object() {
+            continue;
+        }
+        for kid in op["klines"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            if role == "delegate" {
+                delegate("firing", "", kid, n, &oracle_id).await;
+                continue;
+            }
+            let Some(fid) = with(|s| s.kline_frames.get(kid).cloned()) else {
+                continue;
+            };
+            let fired = lifecycle(
+                &format!("/klines/frames/{fid}/firings"),
+                json!({ "step": n, "op": op }),
+                &key,
+            )
+            .await;
+            // k0 is resumed once, at the frame's first firing; later firings are recorded only.
+            if fired["revision"].is_string() && fired["frame"]["firings"].as_i64() == Some(1) {
+                let resumed = lifecycle(
+                    &format!("/frames/{fid}/continuations/k0/resume"),
+                    json!({ "generation": 1 }),
+                    &key,
+                )
+                .await;
+                if resumed["outcome"].is_string() {
+                    count("resumed");
+                }
+            }
+        }
+    }
+    if role == "delegate" {
+        return;
+    }
+    for c in klines["closed"].as_array().into_iter().flatten() {
+        let id = c["id"].as_str().unwrap_or_default();
+        let Some(fid) = with(|s| s.kline_frames.remove(id)) else {
+            continue;
+        };
+        let body = json!({
+            "outcome": c["outcome"], "reason": c["reason"], "step": c["close"]["step"],
+            "difference": c["difference"], "subsumedBy": c["subsumedBy"],
+        });
+        if lifecycle(&format!("/klines/frames/{fid}/close"), body, &key).await["outcome"]
+            .is_string()
+        {
+            count("closed");
+        }
+    }
+}
+
+/// A delegate's request to its oracle's PE, resolved through the instance
+/// registry. Undeliverable: counted, and nothing is started.
+async fn delegate(event: &str, fk: &str, kline: &str, step: i64, oracle_id: &str) {
+    let registry = match std::env::var("RE_REGISTRY_URL") {
+        Ok(url) if !url.is_empty() => send(axum::http::Method::GET, &url, None, "").await,
+        _ => Value::Null,
+    };
+    let pe_url = registry["instances"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|i| i["id"].as_str() == Some(oracle_id))
+        .and_then(|i| i["pe_url"].as_str())
+        .map(|u| u.trim_end_matches('/').to_owned());
+    if let Some(url) = pe_url {
+        let body = json!({ "key": fk, "kline": kline, "instance": re_instance().await, "step": step, "event": event });
+        let answer = send(
+            axum::http::Method::POST,
+            &format!("{url}/api/frames/requests"),
+            Some(&body),
+            "",
+        )
+        .await;
+        if answer["success"] == json!(true) {
+            return;
+        }
+    }
+    count("undelivered");
+}
+
+async fn record_concurrence(fid: &str, request: &Value) -> Value {
+    let r = lifecycle(
+        &format!("/frames/{fid}/concurrences"),
+        json!({ "instance": request["instance"], "kline": request["kline"], "key": request["key"] }),
+        &read_key("lifecycle-starter-shared.token"),
+    )
+    .await;
+    let verdict = r["verdict"].as_str().unwrap_or("pending").to_owned();
+    match verdict.as_str() {
+        "concurrence" => count("concurrences"),
+        "divergence" => count("divergences"),
+        _ => {}
+    }
+    json!({ "success": true, "frame": fid, "verdict": verdict })
+}
+
+/// Pending delegate requests whose key the oracle has now opened.
+async fn settle_pending() {
+    let ready: Vec<(String, Value)> = with(|s| {
+        let (now, keep): (Vec<Value>, Vec<Value>) =
+            std::mem::take(&mut s.pending).into_iter().partition(|p| {
+                s.key_frames
+                    .contains_key(p["key"].as_str().unwrap_or_default())
+            });
+        s.pending = keep;
+        now.into_iter()
+            .map(|p| {
+                (
+                    s.key_frames[p["key"].as_str().unwrap_or_default()].clone(),
+                    p,
+                )
+            })
+            .collect()
+    });
+    for (fid, p) in ready {
+        record_concurrence(&fid, &p).await;
+    }
+}
+
+/// `POST /api/frames/requests`, served by an oracle.
+pub(crate) async fn requests(body: Bytes) -> (StatusCode, Json<Value>) {
+    let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let pending = json!({ "success": true, "frame": null, "verdict": "pending" });
+    let found = with(|s| {
+        if s.role != "oracle" {
+            return Err((
+                StatusCode::CONFLICT,
+                json!({ "error": "this PE is not an oracle" }),
+            ));
+        }
+        if body["event"].as_str() != Some("opened") {
+            return Err((StatusCode::OK, pending.clone()));
+        }
+        match s.key_frames.get(body["key"].as_str().unwrap_or_default()) {
+            Some(fid) => Ok(fid.clone()),
+            None => {
+                s.pending.push(body.clone());
+                Err((StatusCode::OK, pending.clone()))
+            }
+        }
+    });
+    match found {
+        Ok(fid) => (StatusCode::OK, Json(record_concurrence(&fid, &body).await)),
+        Err((status, answer)) => (status, Json(answer)),
+    }
+}
+
+/// `GET /api/frames/started`.
+pub(crate) async fn started() -> Json<Value> {
+    Json(with(|s| {
+        let mut out = json!({
+            "role": s.role,
+            "oracle": if s.oracle.is_empty() { Value::Null } else { json!(s.oracle) },
+            "pending": s.pending.len(),
+            "last": s.last.iter().cloned().collect::<Vec<_>>(),
+        });
+        for name in COUNTS {
+            out[name] = json!(s.counts.get(name).copied().unwrap_or(0));
+        }
+        out
+    }))
+}
