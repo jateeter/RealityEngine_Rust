@@ -494,7 +494,7 @@ impl PerceptionEngine {
         Some(source.clone())
     }
 
-    fn remove_source(&mut self, id: &str) -> bool {
+    pub(crate) fn remove_source(&mut self, id: &str) -> bool {
         self.test_step.remove(id);
         self.walk_state.remove(id);
         self.contention.counters.remove(id);
@@ -1026,7 +1026,6 @@ impl PerceptionEngine {
 
     /// The machine list's interning (C++ `bootstrap_test_sources_from_machine_list`).
     pub(crate) fn bootstrap(&mut self, machines: &Value) -> Bootstrap {
-        self.cache_catalog(machines);
         // Migration, as on C++: a machine holding more than one test source
         // (the old per-sequence form) loses them all, and is interned whole.
         let mut per_machine: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -1292,10 +1291,7 @@ pub(crate) async fn machines(
     let bytes = client::get(&format!("{re_url}/api/machines"))
         .await
         .map_err(|error| (StatusCode::BAD_GATEWAY, Json(json!({ "error": error }))))?;
-    // Read through to the catalog cache (C++ `cache_machine_catalog`).
-    if let Ok(listing) = serde_json::from_slice::<Value>(&bytes) {
-        write(&pe)?.cache_catalog(&listing);
-    }
+    // A plain pass-through: no catalog copy (#972).
     Ok((
         [(axum::http::header::CONTENT_TYPE, "application/json")],
         bytes,

@@ -218,6 +218,7 @@ pub(crate) async fn step(State(engine): State<SharedEngine>) -> Answer {
                 // The committed step's clock (#600), as on POST /api/perceive.
                 let mut out = step.to_json(true, true, true, None);
                 out["clock"] = state.clock_json(state.last_commit, step.step_number);
+                state.apply_step_facts(&mut out, step.step_number as i64);
                 json!({ "success": true, "step": out })
             }
         },

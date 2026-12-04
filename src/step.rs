@@ -27,7 +27,7 @@
 //! universal phases (SURFACE_SPEC.md, "`phaseDetail`: step phase timing").
 
 use super::*;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
 /// Entries each trajectory history keeps (SURFACE_SPEC.md: capped at 1024).
@@ -506,6 +506,8 @@ struct MergeOperation {
     length: usize,
     machine_id: String,
     machine_name: String,
+    /// The transformation the fold applied (SURFACE_SPEC 1.3.0, #972).
+    output_merge: String,
     sequence_ids: Vec<String>,
     values: Vec<f64>,
     provenance: Vec<String>,
@@ -522,9 +524,12 @@ impl MergeOperation {
             "region": { "offset": self.offset, "length": self.length },
             "machineId": self.machine_id,
             "machineName": self.machine_name,
+            "outputMergeTransformation": self.output_merge,
             "sequenceIds": self.sequence_ids,
             "values": self.values,
             "provenance": self.provenance,
+            // Filled from the K-line tracker; [] with capture off.
+            "klines": [],
         });
         if let Some(governance) = &self.governance {
             out["governance"] = governance.clone();
@@ -857,7 +862,22 @@ impl Engine {
                                         space.get(machine.input_offset + i).copied().unwrap_or(0.0)
                                     })
                                     .collect();
-                                let transition = machine.respond(&snapshot, overriding);
+                                let bus_inputs: BTreeMap<String, Vec<f64>> = machine
+                                    .buses
+                                    .iter()
+                                    .map(|(bus, ((offset, length), _))| {
+                                        (
+                                            bus.clone(),
+                                            (0..*length)
+                                                .map(|i| {
+                                                    space.get(offset + i).copied().unwrap_or(0.0)
+                                                })
+                                                .collect(),
+                                        )
+                                    })
+                                    .collect();
+                                let transition =
+                                    machine.respond_with(&snapshot, overriding, &bus_inputs);
                                 Composed {
                                     id: (*id).clone(),
                                     snapshot,
@@ -888,6 +908,59 @@ impl Engine {
         } in composed
         {
             let machine = &self.machines[&id];
+            // A bus-bound CES presents on its bus's output region, as an entry
+            // of its own folded under `or`, whatever the machine's own CESs
+            // did (SURFACE_SPEC "Re-deployment", #972).
+            if let Some(Value::Object(by_bus)) = transition
+                .as_object_mut()
+                .and_then(|o| o.remove("%busOutputs"))
+            {
+                for (bus, outs) in by_bus {
+                    let Some((_, (out_offset, out_length))) = machine.buses.get(&bus).copied()
+                    else {
+                        continue;
+                    };
+                    let outs: Vec<Value> = outs.as_array().cloned().unwrap_or_default();
+                    let vectors: Vec<Vec<f64>> = outs
+                        .iter()
+                        .map(|o| crate::machine_routes::numbers(&o["vector"]))
+                        .collect();
+                    let refs: Vec<&[f64]> = vectors.iter().map(Vec::as_slice).collect();
+                    let Some(values) = crate::fold_outputs(&refs, "or", None) else {
+                        continue;
+                    };
+                    let mut sequence_ids: Vec<String> = outs
+                        .iter()
+                        .filter_map(|o| o["sequenceId"].as_str().map(str::to_owned))
+                        .collect();
+                    sequence_ids.sort();
+                    sequence_ids.dedup();
+                    let mut provenance: Vec<String> = Vec::new();
+                    for p in outs
+                        .iter()
+                        .flat_map(|o| o["provenance"].as_array().cloned().unwrap_or_default())
+                    {
+                        if let Some(p) = p.as_str()
+                            && !provenance.iter().any(|x| x == p)
+                        {
+                            provenance.push(p.to_owned());
+                        }
+                    }
+                    merges.push(MergeOperation {
+                        offset: out_offset,
+                        length: out_length,
+                        machine_id: id.clone(),
+                        machine_name: machine.name.clone(),
+                        output_merge: "or".to_owned(),
+                        sequence_ids,
+                        values,
+                        provenance,
+                        governance: None,
+                        rag_status_code: String::new(),
+                        deprecation: None,
+                    });
+                }
+            }
             if !machine.transitions_inhibited {
                 self.coverage.record(&id, &machine.name, &transition);
             }
@@ -1037,6 +1110,7 @@ impl Engine {
                     length: output_length,
                     machine_id: id.clone(),
                     machine_name: machine.name.clone(),
+                    output_merge: machine.output_merge.clone(),
                     sequence_ids,
                     values,
                     provenance,
@@ -1363,6 +1437,7 @@ pub(crate) async fn perceive(
     // The committed step's clock, so a PE can key what it records by the RE's
     // (instance, commit) (SURFACE_SPEC "Identity, clock and parity", #600).
     out["clock"] = state.clock_json(state.last_commit, step.step_number);
+    state.apply_step_facts(&mut out, step.step_number as i64);
     // No subscriber is not an error: the step stands whether or not anyone
     // is watching.
     if let Ok(bytes) = ecmascript_json(&out) {

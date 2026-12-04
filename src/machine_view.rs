@@ -91,6 +91,7 @@ impl Sequence {
             ("schemaVersion", &self.schema_version),
             ("deprecatedAt", &self.deprecated_at),
             ("replacedBy", &self.replaced_by),
+            ("bus", &self.bus),
         ] {
             if !value.is_empty() {
                 out[key] = json!(value);

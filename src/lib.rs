@@ -136,7 +136,14 @@ struct Sequence {
     /// `deprecatedAt` and `replacedBy`, as declared; empty when not.
     deprecated_at: String,
     replaced_by: String,
+    /// The `mutation-bus` interconnection this CES is bound to, or empty: it
+    /// reads that edge's busInputRegion and writes its busOutputRegion
+    /// (SURFACE_SPEC "Re-deployment", RealityEngine_CI#972).
+    bus: String,
 }
+
+/// A `mutation-bus` edge's (busInputRegion, busOutputRegion), as (offset, length).
+pub(crate) type BusRegions = ((usize, usize), (usize, usize));
 
 #[derive(Clone)]
 struct Machine {
@@ -169,6 +176,10 @@ struct Machine {
     clone_of: Option<String>,
     asset_id: String,
     envelope_id: String,
+    /// The machine's `mutation-bus` interconnections by id, and the
+    /// notification one's id (#972).
+    buses: BTreeMap<String, BusRegions>,
+    notification_bus: String,
 }
 
 /// CES coverage, as C++'s `CesCoverageRegistry` keeps it: counters since the
@@ -325,6 +336,12 @@ pub struct Engine {
     /// the `mapping_version` it was computed at.
     corpus_fingerprint: String,
     fingerprint_version: Option<u64>,
+    /// Re-deployment (#972): the swaps the next committed step reports, and
+    /// (step, swaps) for the step that reports them.
+    pub(crate) pending_redeployed: Vec<Value>,
+    /// Prepared forms by machine id, (digest, machine), in arrival order.
+    pub(crate) prepared: BTreeMap<String, Vec<(String, Machine)>>,
+    pub(crate) redeployed_at: (i64, Vec<Value>),
     /// Runtime snapshots (RealityEngine_CI#287, #81): every retained step's
     /// active list, contributions and clock, and the snapshot store.
     retention: snapshot::Retention,
@@ -505,6 +522,42 @@ impl Machine {
 
         let mapping = machine.get("perceptualMapping").unwrap_or(&Value::Null);
         let input_region = mapping.get("input").unwrap_or(&Value::Null);
+        // mutation-bus interconnections (SURFACE_SPEC "Re-deployment", #972).
+        let mut buses: BTreeMap<String, BusRegions> = BTreeMap::new();
+        let mut notification_bus = String::new();
+        for ic in machine
+            .get("metadata")
+            .and_then(|m| m.get("interconnections"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if ic.get("type").and_then(Value::as_str) != Some("mutation-bus") {
+                continue;
+            }
+            let bus_id = string(ic.get("id"), "");
+            let region_of = |key: &str| {
+                ic.get(key)
+                    .filter(|r| r.is_object())
+                    .map(|r| (integer(r.get("offset"), 0), integer(r.get("length"), 0)))
+            };
+            let (Some(bus_in), Some(bus_out)) =
+                (region_of("busInputRegion"), region_of("busOutputRegion"))
+            else {
+                return Err(EngineError::bad_request(
+                    "mutation-bus interconnection needs id, busInputRegion and busOutputRegion",
+                ));
+            };
+            if bus_id.is_empty() {
+                return Err(EngineError::bad_request(
+                    "mutation-bus interconnection needs id, busInputRegion and busOutputRegion",
+                ));
+            }
+            if ic.get("role").and_then(Value::as_str) == Some("notification") {
+                notification_bus = bus_id.clone();
+            }
+            buses.insert(bus_id, (bus_in, bus_out));
+        }
         let sequences_json = machine
             .get("sequences")
             .and_then(Value::as_array)
@@ -633,6 +686,15 @@ impl Machine {
                         events,
                         deprecated_at: string(sequence_json.get("deprecatedAt"), ""),
                         replaced_by: string(sequence_json.get("replacedBy"), ""),
+                        bus: {
+                            let bus = string(sequence_json.get("bus"), "");
+                            if !bus.is_empty() && !buses.contains_key(&bus) {
+                                return Err(EngineError::bad_request(format!(
+                                    "sequence {sequence_id} binds unknown bus {bus}"
+                                )));
+                            }
+                            bus
+                        },
                     },
                 )
                 .is_some()
@@ -670,6 +732,8 @@ impl Machine {
             clone_of: None,
             asset_id: String::new(),
             envelope_id: String::new(),
+            buses,
+            notification_bus,
         })
     }
 
@@ -722,13 +786,32 @@ impl Machine {
         }
     }
 
-    fn transition(&mut self, input: &[f64], overriding: Option<&str>) -> Value {
+    fn transition(
+        &mut self,
+        input: &[f64],
+        overriding: Option<&str>,
+        bus_inputs: &BTreeMap<String, Vec<f64>>,
+    ) -> Value {
         let timestamp = now_ms();
         let mut sequence_results = serde_json::Map::new();
         let mut all_outputs: Vec<(String, Output, Vec<String>)> = Vec::new();
         let mut sequence_output_count = 0;
+        let mut main_sequences = 0;
+        // A bus-bound CES's outputs, by bus: kept out of the arbiter and the
+        // fold, presented on the bus's output region (#972).
+        let mut bus_outputs: BTreeMap<String, Vec<Value>> = BTreeMap::new();
 
         for sequence in self.sequences.values_mut() {
+            let zeros: Vec<f64>;
+            let input: &[f64] = if sequence.bus.is_empty() {
+                main_sequences += 1;
+                input
+            } else if let Some(bus_input) = bus_inputs.get(&sequence.bus) {
+                bus_input
+            } else {
+                zeros = vec![0.0; self.buses.get(&sequence.bus).map_or(0, |r| r.0.1)];
+                &zeros
+            };
             for event in sequence.events.values_mut() {
                 event.was_just_matched = false;
             }
@@ -769,7 +852,13 @@ impl Machine {
                         "timestamp": timestamp,
                         "provenance": provenance,
                     }));
-                    all_outputs.push((sequence.id.clone(), output, provenance.clone()));
+                    if sequence.bus.is_empty() {
+                        all_outputs.push((sequence.id.clone(), output, provenance.clone()));
+                    } else {
+                        bus_outputs.entry(sequence.bus.clone()).or_default().push(json!({
+                            "sequenceId": sequence.id, "vector": output.vector, "provenance": provenance,
+                        }));
+                    }
                 }
                 if !event.initial && event.outputs.is_empty() && !event.next_ids.is_empty() {
                     event.active = false;
@@ -790,7 +879,7 @@ impl Machine {
                     activated.push(next_id);
                 }
             }
-            if !emitted.is_empty() {
+            if !emitted.is_empty() && sequence.bus.is_empty() {
                 sequence_output_count += 1;
             }
             sequence_results.insert(
@@ -804,7 +893,7 @@ impl Machine {
         }
 
         let has_output = match self.arbiter_rule.as_str() {
-            "and" => !self.sequences.is_empty() && sequence_output_count == self.sequences.len(),
+            "and" => main_sequences > 0 && sequence_output_count == main_sequences,
             "or" => sequence_output_count > 0,
             _ => !all_outputs.is_empty(),
         };
@@ -836,7 +925,7 @@ impl Machine {
         } else {
             None
         };
-        json!({
+        let mut result = json!({
             "machineId": self.id,
             "inputEvent": input,
             "timestamp": timestamp,
@@ -845,11 +934,16 @@ impl Machine {
             "mergedOutput": merged,
             "arbiterMetadata": {
                 "rule": self.arbiter_rule,
-                "totalInputs": self.sequences.len(),
+                "totalInputs": main_sequences,
                 "sequencesWithOutput": sequence_output_count,
                 "shouldOutput": has_output,
             },
-        })
+        });
+        // Internal, taken off by the step before anything is serialised.
+        if !bus_outputs.is_empty() {
+            result["%busOutputs"] = json!(bus_outputs);
+        }
+        result
     }
 
     /// A Reality Event presented to this machine. Inhibited, it is accepted
@@ -867,6 +961,20 @@ impl Machine {
     /// The transition result for `input`, without recording coverage: the step
     /// composes machines in parallel and records their coverage after the join.
     fn respond(&mut self, input: &[f64], overriding: Option<&str>) -> Value {
+        let mut result = self.respond_with(input, overriding, &BTreeMap::new());
+        if let Some(o) = result.as_object_mut() {
+            o.remove("%busOutputs");
+        }
+        result
+    }
+
+    /// As `respond`, with each `mutation-bus` edge's input slice (#972).
+    fn respond_with(
+        &mut self,
+        input: &[f64],
+        overriding: Option<&str>,
+        bus_inputs: &BTreeMap<String, Vec<f64>>,
+    ) -> Value {
         if self.transitions_inhibited {
             let empty: serde_json::Map<String, Value> = self
                 .sequences
@@ -893,7 +1001,7 @@ impl Machine {
                 },
             });
         }
-        self.transition(input, overriding)
+        self.transition(input, overriding, bus_inputs)
     }
 }
 
@@ -954,7 +1062,7 @@ fn chain_member(cell: f64) -> f64 {
     }
 }
 
-fn fold_outputs(
+pub(crate) fn fold_outputs(
     vectors: &[&[f64]],
     transformation: &str,
     chain_top: Option<usize>,
@@ -1082,6 +1190,12 @@ impl Engine {
                         .saturating_add(integer(output.and_then(|region| region.get("length")), 0)),
                 )
                 .max(integer(input.and_then(|region| region.get("offset")), 0));
+        }
+        for ((in_offset, in_length), (out_offset, out_length)) in machine.buses.values() {
+            self.dimension = self
+                .dimension
+                .max(in_offset.saturating_add(*in_length))
+                .max(out_offset.saturating_add(*out_length));
         }
         self.machines.insert(machine.id.clone(), machine);
         self.mapping_version += 1;
@@ -1992,6 +2106,8 @@ impl Engine {
     }
 
     pub fn reset(&mut self, clear_audit: bool) {
+        // A reset releases every prepared re-deployment (#972).
+        self.prepared.clear();
         self.reset_space();
         self.step = 0;
         if clear_audit {
@@ -2092,10 +2208,15 @@ impl Engine {
         osre: &step::TrajectoryEntry,
         ops: Vec<kline::Op>,
     ) {
+        // The step reports its corpus whatever capture says (#972), and the
+        // re-deployments swapped in before it.
+        self.refresh_corpus_facts();
+        let mut swaps = std::mem::take(&mut self.pending_redeployed);
+        swaps.sort_by(|a, b| a["machine"].as_str().cmp(&b["machine"].as_str()));
+        self.redeployed_at = (step, swaps);
         if !self.klines.controls.capture {
             return;
         }
-        self.refresh_corpus_facts();
         let view = kline::StepView {
             step,
             commit,
@@ -2108,6 +2229,50 @@ impl Engine {
         };
         if let Err(error) = self.klines.on_step(&view) {
             kline_failed(&mut self.klines, &error);
+        }
+    }
+}
+
+impl Engine {
+    /// What a step reports beside its clock (SURFACE_SPEC 1.3.0,
+    /// RealityEngine_CI#972): the corpus it ran under, its K-line delta (null
+    /// with capture off), what was re-deployed before it, and on each merge
+    /// entry the K-lines that asserted it.
+    pub(crate) fn apply_step_facts(&self, out: &mut Value, step: i64) {
+        let capture = self.klines.controls.capture;
+        let delta = (capture && self.klines.delta.step == step).then_some(&self.klines.delta);
+        out["corpus"] = json!({ "algorithm": "sha256/resident-declared-v1", "fingerprint": self.corpus_fingerprint });
+        out["klines"] = if capture {
+            json!({
+                "opened": delta.map_or(Vec::new(), |d| d.opened.clone()),
+                "closed": delta.map_or(Vec::new(), |d| d.closed.clone()),
+                "sustainEnded": delta.map_or(Vec::new(), |d| d.sustain_ended.clone()),
+            })
+        } else {
+            Value::Null
+        };
+        out["redeployed"] = json!(if self.redeployed_at.0 == step {
+            self.redeployed_at.1.clone()
+        } else {
+            Vec::new()
+        });
+        if let Some(batch) = out["mergeBatch"].as_array_mut() {
+            for op in batch {
+                let machine = op["machineName"].as_str().unwrap_or("").to_owned();
+                let mut ids: Vec<String> = op["sequenceIds"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|s| s.as_str())
+                    .filter_map(|s| {
+                        delta
+                            .and_then(|d| d.asserted.get(&(machine.clone(), s.to_owned())).cloned())
+                    })
+                    .collect();
+                ids.sort();
+                ids.dedup();
+                op["klines"] = json!(ids);
+            }
         }
     }
 }
@@ -2635,6 +2800,9 @@ pub fn app(engine: Engine) -> Router {
                 .patch(machine_routes::patch)
                 .delete(delete_machine),
         )
+        .route("/api/machines/{id}/prepare", post(machine_routes::prepare))
+        .route("/api/machines/{id}/prepared", get(machine_routes::prepared))
+        .route("/api/machines/{id}/swap", post(machine_routes::swap))
         .route("/api/machines/{id}/process", post(process_machine))
         .route("/api/machines/{id}/export", get(machine_view::export))
         .route(
@@ -3842,7 +4010,16 @@ mod tests {
             .collect();
         assert_eq!(
             keys,
-            ["clock", "eventBus", "mergeBatch", "stepNumber", "timestamp"]
+            [
+                "clock",
+                "corpus",
+                "eventBus",
+                "klines",
+                "mergeBatch",
+                "redeployed",
+                "stepNumber",
+                "timestamp"
+            ]
         );
         let step = push(json!({ "vector": [1], "includeMachineResults": true })).await;
         assert!(
@@ -4744,7 +4921,16 @@ mod tests {
             .collect();
         assert_eq!(
             keys,
-            ["clock", "eventBus", "mergeBatch", "stepNumber", "timestamp"]
+            [
+                "clock",
+                "corpus",
+                "eventBus",
+                "klines",
+                "mergeBatch",
+                "redeployed",
+                "stepNumber",
+                "timestamp"
+            ]
         );
     }
 
@@ -6479,11 +6665,14 @@ mod tests {
             [
                 "activeRegions",
                 "clock",
+                "corpus",
                 "eventBus",
+                "klines",
                 "machineResults",
                 "mergeBatch",
                 "perceptualSpace",
                 "perceptualSpaceIsDebugProjection",
+                "redeployed",
                 "stepNumber",
                 "timestamp"
             ]
