@@ -4,18 +4,18 @@
   "source": {
     "repository": "jateeter/RealityEngine_CI",
     "path": "SURFACE_SPEC.md",
-    "commit": "1b05c2f916a9f578a9d747d5600115bf8f1dc051",
-    "sha256": "888bde38971a12c3f98cc9e9bbfb0c1f262dc127c2bf1cbaf28b28e65a7fa421"
+    "commit": "18af485a5fbb8c24767d1418ed901f68ca975311",
+    "sha256": "5ba204860f90edc26df8f90d1868c3b070da5e97e70240c533bd115d53ce3d2b"
   },
   "excluded": [
     "Manager (Visualizer) Surface: Manager's surface, not an engine's"
   ],
   "counts": {
-    "RE": 94,
-    "PE": 51,
+    "RE": 97,
+    "PE": 54,
     "RE-phase2": 6
   },
-  "routesSha256": "0e9bf7c988d4d110147c92433d3b0062de9208eaba8d4aa6f9922612c2c6e09e",
+  "routesSha256": "75e52b6697e14cbf081bfe7896960a7b84fb8950d19b52cf2b84a6144c44750f",
   "routes": [
     {
       "id": "RE GET /",
@@ -111,7 +111,7 @@
       "group": "Runtime Introspection",
       "method": "GET",
       "path": "/api/runtime/metrics",
-      "specLine": 956
+      "specLine": 979
     },
     {
       "id": "RE GET /api/runtime/vector-space",
@@ -119,7 +119,7 @@
       "group": "Runtime Introspection",
       "method": "GET",
       "path": "/api/runtime/vector-space",
-      "specLine": 957
+      "specLine": 980
     },
     {
       "id": "RE GET /api/runtime/storage-footprint",
@@ -127,7 +127,7 @@
       "group": "Runtime Introspection",
       "method": "GET",
       "path": "/api/runtime/storage-footprint",
-      "specLine": 958
+      "specLine": 981
     },
     {
       "id": "RE GET /api/runtime/options",
@@ -135,7 +135,7 @@
       "group": "Runtime Introspection",
       "method": "GET",
       "path": "/api/runtime/options",
-      "specLine": 959
+      "specLine": 982
     },
     {
       "id": "RE PATCH /api/runtime/options",
@@ -143,7 +143,7 @@
       "group": "Runtime Introspection",
       "method": "PATCH",
       "path": "/api/runtime/options",
-      "specLine": 960
+      "specLine": 983
     },
     {
       "id": "RE POST /api/vectors/search",
@@ -151,7 +151,7 @@
       "group": "Vectors",
       "method": "POST",
       "path": "/api/vectors/search",
-      "specLine": 966
+      "specLine": 989
     },
     {
       "id": "RE POST /api/vectors",
@@ -159,7 +159,7 @@
       "group": "Vectors",
       "method": "POST",
       "path": "/api/vectors",
-      "specLine": 967
+      "specLine": 990
     },
     {
       "id": "RE GET /api/vectors/:id",
@@ -167,7 +167,7 @@
       "group": "Vectors",
       "method": "GET",
       "path": "/api/vectors/:id",
-      "specLine": 968
+      "specLine": 991
     },
     {
       "id": "RE DELETE /api/vectors/:id",
@@ -175,7 +175,7 @@
       "group": "Vectors",
       "method": "DELETE",
       "path": "/api/vectors/:id",
-      "specLine": 969
+      "specLine": 992
     },
     {
       "id": "RE GET /api/sequences",
@@ -183,7 +183,7 @@
       "group": "Sequences",
       "method": "GET",
       "path": "/api/sequences",
-      "specLine": 975
+      "specLine": 998
     },
     {
       "id": "RE POST /api/sequences",
@@ -191,7 +191,7 @@
       "group": "Sequences",
       "method": "POST",
       "path": "/api/sequences",
-      "specLine": 976
+      "specLine": 999
     },
     {
       "id": "RE GET /api/sequences/:id",
@@ -199,7 +199,7 @@
       "group": "Sequences",
       "method": "GET",
       "path": "/api/sequences/:id",
-      "specLine": 977
+      "specLine": 1000
     },
     {
       "id": "RE DELETE /api/sequences/:id",
@@ -207,7 +207,7 @@
       "group": "Sequences",
       "method": "DELETE",
       "path": "/api/sequences/:id",
-      "specLine": 978
+      "specLine": 1001
     },
     {
       "id": "RE POST /api/sequences/:id/reset",
@@ -215,7 +215,7 @@
       "group": "Sequences",
       "method": "POST",
       "path": "/api/sequences/:id/reset",
-      "specLine": 979
+      "specLine": 1002
     },
     {
       "id": "RE POST /api/sequences/:id/vectors",
@@ -223,7 +223,7 @@
       "group": "Sequences",
       "method": "POST",
       "path": "/api/sequences/:id/vectors",
-      "specLine": 980
+      "specLine": 1003
     },
     {
       "id": "RE POST /api/sequences/persist",
@@ -231,7 +231,7 @@
       "group": "Sequences",
       "method": "POST",
       "path": "/api/sequences/persist",
-      "specLine": 981
+      "specLine": 1004
     },
     {
       "id": "RE GET /api/engine/stats",
@@ -239,7 +239,7 @@
       "group": "Engine",
       "method": "GET",
       "path": "/api/engine/stats",
-      "specLine": 987
+      "specLine": 1010
     },
     {
       "id": "RE GET /api/engine/active",
@@ -247,7 +247,7 @@
       "group": "Engine",
       "method": "GET",
       "path": "/api/engine/active",
-      "specLine": 988
+      "specLine": 1011
     },
     {
       "id": "RE GET /api/engine/history",
@@ -255,7 +255,7 @@
       "group": "Engine",
       "method": "GET",
       "path": "/api/engine/history",
-      "specLine": 989
+      "specLine": 1012
     },
     {
       "id": "RE GET /api/engine/osre-history",
@@ -263,7 +263,7 @@
       "group": "Engine",
       "method": "GET",
       "path": "/api/engine/osre-history",
-      "specLine": 990
+      "specLine": 1013
     },
     {
       "id": "RE GET /api/engine/isre-history",
@@ -271,7 +271,7 @@
       "group": "Engine",
       "method": "GET",
       "path": "/api/engine/isre-history",
-      "specLine": 991
+      "specLine": 1014
     },
     {
       "id": "RE GET /api/engine/steps/:n/pair",
@@ -279,7 +279,7 @@
       "group": "Engine",
       "method": "GET",
       "path": "/api/engine/steps/:n/pair",
-      "specLine": 992
+      "specLine": 1015
     },
     {
       "id": "RE GET /api/engine/clock",
@@ -287,7 +287,7 @@
       "group": "Engine",
       "method": "GET",
       "path": "/api/engine/clock",
-      "specLine": 993
+      "specLine": 1016
     },
     {
       "id": "RE GET /api/arbitration",
@@ -295,7 +295,7 @@
       "group": "Engine",
       "method": "GET",
       "path": "/api/arbitration",
-      "specLine": 994
+      "specLine": 1017
     },
     {
       "id": "RE GET /api/klines",
@@ -303,7 +303,7 @@
       "group": "Engine",
       "method": "GET",
       "path": "/api/klines",
-      "specLine": 995
+      "specLine": 1018
     },
     {
       "id": "RE GET /api/klines/open",
@@ -311,7 +311,7 @@
       "group": "Engine",
       "method": "GET",
       "path": "/api/klines/open",
-      "specLine": 996
+      "specLine": 1019
     },
     {
       "id": "RE GET /api/klines/stats",
@@ -319,7 +319,7 @@
       "group": "Engine",
       "method": "GET",
       "path": "/api/klines/stats",
-      "specLine": 997
+      "specLine": 1020
     },
     {
       "id": "RE GET /api/klines/:id",
@@ -327,7 +327,7 @@
       "group": "Engine",
       "method": "GET",
       "path": "/api/klines/:id",
-      "specLine": 998
+      "specLine": 1021
     },
     {
       "id": "RE POST /api/klines/export",
@@ -335,7 +335,7 @@
       "group": "Engine",
       "method": "POST",
       "path": "/api/klines/export",
-      "specLine": 999
+      "specLine": 1022
     },
     {
       "id": "RE POST /api/runtime/snapshot",
@@ -343,7 +343,7 @@
       "group": "Engine",
       "method": "POST",
       "path": "/api/runtime/snapshot",
-      "specLine": 1000
+      "specLine": 1023
     },
     {
       "id": "RE GET /api/runtime/snapshots",
@@ -351,7 +351,7 @@
       "group": "Engine",
       "method": "GET",
       "path": "/api/runtime/snapshots",
-      "specLine": 1001
+      "specLine": 1024
     },
     {
       "id": "RE GET /api/runtime/snapshot/:id",
@@ -359,7 +359,7 @@
       "group": "Engine",
       "method": "GET",
       "path": "/api/runtime/snapshot/:id",
-      "specLine": 1002
+      "specLine": 1025
     },
     {
       "id": "RE POST /api/runtime/snapshots/nearest",
@@ -367,7 +367,7 @@
       "group": "Engine",
       "method": "POST",
       "path": "/api/runtime/snapshots/nearest",
-      "specLine": 1003
+      "specLine": 1026
     },
     {
       "id": "RE DELETE /api/runtime/snapshot/:id",
@@ -375,7 +375,7 @@
       "group": "Engine",
       "method": "DELETE",
       "path": "/api/runtime/snapshot/:id",
-      "specLine": 1004
+      "specLine": 1027
     },
     {
       "id": "RE POST /api/runtime/restore",
@@ -383,7 +383,7 @@
       "group": "Engine",
       "method": "POST",
       "path": "/api/runtime/restore",
-      "specLine": 1005
+      "specLine": 1028
     },
     {
       "id": "RE POST /api/engine/process",
@@ -391,7 +391,7 @@
       "group": "Engine",
       "method": "POST",
       "path": "/api/engine/process",
-      "specLine": 1006
+      "specLine": 1029
     },
     {
       "id": "RE POST /api/engine/reset",
@@ -399,7 +399,7 @@
       "group": "Engine",
       "method": "POST",
       "path": "/api/engine/reset",
-      "specLine": 1007
+      "specLine": 1030
     },
     {
       "id": "RE GET /api/machines",
@@ -407,7 +407,7 @@
       "group": "Machines",
       "method": "GET",
       "path": "/api/machines",
-      "specLine": 1614
+      "specLine": 1637
     },
     {
       "id": "RE POST /api/machines",
@@ -415,7 +415,7 @@
       "group": "Machines",
       "method": "POST",
       "path": "/api/machines",
-      "specLine": 1615
+      "specLine": 1638
     },
     {
       "id": "RE GET /api/machines/:id",
@@ -423,7 +423,7 @@
       "group": "Machines",
       "method": "GET",
       "path": "/api/machines/:id",
-      "specLine": 1616
+      "specLine": 1639
     },
     {
       "id": "RE PUT /api/machines/:id",
@@ -431,7 +431,7 @@
       "group": "Machines",
       "method": "PUT",
       "path": "/api/machines/:id",
-      "specLine": 1617
+      "specLine": 1640
     },
     {
       "id": "RE PATCH /api/machines/:id",
@@ -439,7 +439,7 @@
       "group": "Machines",
       "method": "PATCH",
       "path": "/api/machines/:id",
-      "specLine": 1618
+      "specLine": 1641
     },
     {
       "id": "RE DELETE /api/machines/:id",
@@ -447,7 +447,7 @@
       "group": "Machines",
       "method": "DELETE",
       "path": "/api/machines/:id",
-      "specLine": 1619
+      "specLine": 1642
     },
     {
       "id": "RE POST /api/machines/:id/process",
@@ -455,7 +455,7 @@
       "group": "Machines",
       "method": "POST",
       "path": "/api/machines/:id/process",
-      "specLine": 1620
+      "specLine": 1643
     },
     {
       "id": "RE POST /api/machines/:id/process-universal",
@@ -463,7 +463,7 @@
       "group": "Machines",
       "method": "POST",
       "path": "/api/machines/:id/process-universal",
-      "specLine": 1621
+      "specLine": 1644
     },
     {
       "id": "RE POST /api/machines/:id/whatif",
@@ -471,7 +471,7 @@
       "group": "Machines",
       "method": "POST",
       "path": "/api/machines/:id/whatif",
-      "specLine": 1622
+      "specLine": 1645
     },
     {
       "id": "RE POST /api/machines/:id/whatif-universal",
@@ -479,7 +479,7 @@
       "group": "Machines",
       "method": "POST",
       "path": "/api/machines/:id/whatif-universal",
-      "specLine": 1623
+      "specLine": 1646
     },
     {
       "id": "RE POST /api/machines/process-universal/all",
@@ -487,7 +487,7 @@
       "group": "Machines",
       "method": "POST",
       "path": "/api/machines/process-universal/all",
-      "specLine": 1624
+      "specLine": 1647
     },
     {
       "id": "RE GET /api/machines/json/list",
@@ -495,7 +495,7 @@
       "group": "Machines",
       "method": "GET",
       "path": "/api/machines/json/list",
-      "specLine": 1625
+      "specLine": 1648
     },
     {
       "id": "RE GET /api/machines/json/:name",
@@ -503,7 +503,7 @@
       "group": "Machines",
       "method": "GET",
       "path": "/api/machines/json/:name",
-      "specLine": 1626
+      "specLine": 1649
     },
     {
       "id": "RE POST /api/machines/json/import",
@@ -511,7 +511,7 @@
       "group": "Machines",
       "method": "POST",
       "path": "/api/machines/json/import",
-      "specLine": 1627
+      "specLine": 1650
     },
     {
       "id": "RE GET /api/machines/:id/export",
@@ -519,7 +519,7 @@
       "group": "Machines",
       "method": "GET",
       "path": "/api/machines/:id/export",
-      "specLine": 1628
+      "specLine": 1651
     },
     {
       "id": "RE GET /api/machines/:id/checkpoints",
@@ -527,7 +527,7 @@
       "group": "Machines",
       "method": "GET",
       "path": "/api/machines/:id/checkpoints",
-      "specLine": 1629
+      "specLine": 1652
     },
     {
       "id": "RE POST /api/machines/:id/checkpoints",
@@ -535,7 +535,7 @@
       "group": "Machines",
       "method": "POST",
       "path": "/api/machines/:id/checkpoints",
-      "specLine": 1630
+      "specLine": 1653
     },
     {
       "id": "RE POST /api/machines/:machineId/checkpoints/:cpId/restore",
@@ -543,7 +543,7 @@
       "group": "Machines",
       "method": "POST",
       "path": "/api/machines/:machineId/checkpoints/:cpId/restore",
-      "specLine": 1631
+      "specLine": 1654
     },
     {
       "id": "RE DELETE /api/machines/:machineId/checkpoints/:cpId",
@@ -551,7 +551,7 @@
       "group": "Machines",
       "method": "DELETE",
       "path": "/api/machines/:machineId/checkpoints/:cpId",
-      "specLine": 1632
+      "specLine": 1655
     },
     {
       "id": "RE GET /api/buses/semantic",
@@ -559,7 +559,7 @@
       "group": "Machines",
       "method": "GET",
       "path": "/api/buses/semantic",
-      "specLine": 1633
+      "specLine": 1656
     },
     {
       "id": "RE GET /api/buses/semantic/:id",
@@ -567,7 +567,7 @@
       "group": "Machines",
       "method": "GET",
       "path": "/api/buses/semantic/:id",
-      "specLine": 1634
+      "specLine": 1657
     },
     {
       "id": "RE GET /api/machines/cloneable",
@@ -575,7 +575,7 @@
       "group": "Cloneable machines",
       "method": "GET",
       "path": "/api/machines/cloneable",
-      "specLine": 1646
+      "specLine": 1699
     },
     {
       "id": "RE POST /api/engine/clone/machine/:machineId",
@@ -583,7 +583,7 @@
       "group": "Cloneable machines",
       "method": "POST",
       "path": "/api/engine/clone/machine/:machineId",
-      "specLine": 1647
+      "specLine": 1700
     },
     {
       "id": "RE POST /api/engine/recycle/machine/:cloneId",
@@ -591,7 +591,7 @@
       "group": "Cloneable machines",
       "method": "POST",
       "path": "/api/engine/recycle/machine/:cloneId",
-      "specLine": 1648
+      "specLine": 1701
     },
     {
       "id": "RE GET /api/engine/clones",
@@ -599,7 +599,31 @@
       "group": "Cloneable machines",
       "method": "GET",
       "path": "/api/engine/clones",
-      "specLine": 1649
+      "specLine": 1702
+    },
+    {
+      "id": "RE POST /api/machines/:id/prepare",
+      "layer": "RE",
+      "group": "Re-deployment *(owner, 2026-12-03; #972)*",
+      "method": "POST",
+      "path": "/api/machines/:id/prepare",
+      "specLine": 2036
+    },
+    {
+      "id": "RE POST /api/machines/:id/swap",
+      "layer": "RE",
+      "group": "Re-deployment *(owner, 2026-12-03; #972)*",
+      "method": "POST",
+      "path": "/api/machines/:id/swap",
+      "specLine": 2037
+    },
+    {
+      "id": "RE GET /api/machines/:id/prepared",
+      "layer": "RE",
+      "group": "Re-deployment *(owner, 2026-12-03; #972)*",
+      "method": "GET",
+      "path": "/api/machines/:id/prepared",
+      "specLine": 2038
     },
     {
       "id": "RE GET /api/machine-graph",
@@ -607,7 +631,7 @@
       "group": "Machine Graph",
       "method": "GET",
       "path": "/api/machine-graph",
-      "specLine": 1932
+      "specLine": 2219
     },
     {
       "id": "RE POST /api/perceptual-simulation/configure/chunk",
@@ -615,7 +639,7 @@
       "group": "Perceptual Simulation",
       "method": "POST",
       "path": "/api/perceptual-simulation/configure/chunk",
-      "specLine": 1938
+      "specLine": 2225
     },
     {
       "id": "RE POST /api/perceptual-simulation/configure/commit",
@@ -623,7 +647,7 @@
       "group": "Perceptual Simulation",
       "method": "POST",
       "path": "/api/perceptual-simulation/configure/commit",
-      "specLine": 1939
+      "specLine": 2226
     },
     {
       "id": "RE POST /api/perceptual-simulation/start",
@@ -631,7 +655,7 @@
       "group": "Perceptual Simulation",
       "method": "POST",
       "path": "/api/perceptual-simulation/start",
-      "specLine": 1940
+      "specLine": 2227
     },
     {
       "id": "RE POST /api/perceptual-simulation/stop",
@@ -639,7 +663,7 @@
       "group": "Perceptual Simulation",
       "method": "POST",
       "path": "/api/perceptual-simulation/stop",
-      "specLine": 1941
+      "specLine": 2228
     },
     {
       "id": "RE POST /api/perceptual-simulation/step",
@@ -647,7 +671,7 @@
       "group": "Perceptual Simulation",
       "method": "POST",
       "path": "/api/perceptual-simulation/step",
-      "specLine": 1942
+      "specLine": 2229
     },
     {
       "id": "RE POST /api/perceptual-simulation/reset",
@@ -655,7 +679,7 @@
       "group": "Perceptual Simulation",
       "method": "POST",
       "path": "/api/perceptual-simulation/reset",
-      "specLine": 1943
+      "specLine": 2230
     },
     {
       "id": "RE GET /api/perceptual-simulation/state",
@@ -663,7 +687,7 @@
       "group": "Perceptual Simulation",
       "method": "GET",
       "path": "/api/perceptual-simulation/state",
-      "specLine": 1944
+      "specLine": 2231
     },
     {
       "id": "RE GET /api/perceptual-simulation/history",
@@ -671,7 +695,7 @@
       "group": "Perceptual Simulation",
       "method": "GET",
       "path": "/api/perceptual-simulation/history",
-      "specLine": 1945
+      "specLine": 2232
     },
     {
       "id": "RE POST /api/sampler/start",
@@ -679,7 +703,7 @@
       "group": "Sampler",
       "method": "POST",
       "path": "/api/sampler/start",
-      "specLine": 2122
+      "specLine": 2436
     },
     {
       "id": "RE POST /api/sampler/stop",
@@ -687,7 +711,7 @@
       "group": "Sampler",
       "method": "POST",
       "path": "/api/sampler/stop",
-      "specLine": 2123
+      "specLine": 2437
     },
     {
       "id": "RE POST /api/sampler/sample",
@@ -695,7 +719,7 @@
       "group": "Sampler",
       "method": "POST",
       "path": "/api/sampler/sample",
-      "specLine": 2124
+      "specLine": 2438
     },
     {
       "id": "RE GET /api/sampler/stats",
@@ -703,7 +727,7 @@
       "group": "Sampler",
       "method": "GET",
       "path": "/api/sampler/stats",
-      "specLine": 2125
+      "specLine": 2439
     },
     {
       "id": "RE POST /api/perception/observe",
@@ -711,7 +735,7 @@
       "group": "Perception",
       "method": "POST",
       "path": "/api/perception/observe",
-      "specLine": 2131
+      "specLine": 2445
     },
     {
       "id": "RE POST /api/perception/diagnostic",
@@ -719,7 +743,7 @@
       "group": "Perception",
       "method": "POST",
       "path": "/api/perception/diagnostic",
-      "specLine": 2132
+      "specLine": 2446
     },
     {
       "id": "RE POST /api/perceive",
@@ -727,7 +751,7 @@
       "group": "Perception",
       "method": "POST",
       "path": "/api/perceive",
-      "specLine": 2133
+      "specLine": 2447
     },
     {
       "id": "RE GET /api/governance/route",
@@ -735,7 +759,7 @@
       "group": "Governance",
       "method": "GET",
       "path": "/api/governance/route",
-      "specLine": 2139
+      "specLine": 2453
     },
     {
       "id": "RE GET /api/demo/multi-step",
@@ -743,7 +767,7 @@
       "group": "Demos",
       "method": "GET",
       "path": "/api/demo/multi-step",
-      "specLine": 2145
+      "specLine": 2459
     },
     {
       "id": "RE GET /api/demo/data-center",
@@ -751,7 +775,7 @@
       "group": "Demos",
       "method": "GET",
       "path": "/api/demo/data-center",
-      "specLine": 2146
+      "specLine": 2460
     },
     {
       "id": "RE GET /api/demo/kleene-star",
@@ -759,7 +783,7 @@
       "group": "Demos",
       "method": "GET",
       "path": "/api/demo/kleene-star",
-      "specLine": 2147
+      "specLine": 2461
     },
     {
       "id": "RE SSE /api/engine/stream",
@@ -767,7 +791,7 @@
       "group": "Streaming",
       "method": "SSE",
       "path": "/api/engine/stream",
-      "specLine": 2153
+      "specLine": 2467
     },
     {
       "id": "PE GET /",
@@ -775,7 +799,7 @@
       "group": "Info & Health",
       "method": "GET",
       "path": "/",
-      "specLine": 2252
+      "specLine": 2568
     },
     {
       "id": "PE GET /api/health",
@@ -783,7 +807,7 @@
       "group": "Info & Health",
       "method": "GET",
       "path": "/api/health",
-      "specLine": 2253
+      "specLine": 2569
     },
     {
       "id": "PE GET /api/clock",
@@ -791,7 +815,7 @@
       "group": "Info & Health",
       "method": "GET",
       "path": "/api/clock",
-      "specLine": 2254
+      "specLine": 2570
     },
     {
       "id": "PE GET /api/state",
@@ -799,7 +823,7 @@
       "group": "Info & Health",
       "method": "GET",
       "path": "/api/state",
-      "specLine": 2255
+      "specLine": 2571
     },
     {
       "id": "PE POST /api/push",
@@ -807,7 +831,7 @@
       "group": "Push Cycle",
       "method": "POST",
       "path": "/api/push",
-      "specLine": 2396
+      "specLine": 2724
     },
     {
       "id": "PE GET /api/push/:id",
@@ -815,7 +839,7 @@
       "group": "Push Cycle",
       "method": "GET",
       "path": "/api/push/:id",
-      "specLine": 2397
+      "specLine": 2725
     },
     {
       "id": "PE POST /api/auto/start",
@@ -823,7 +847,7 @@
       "group": "Push Cycle",
       "method": "POST",
       "path": "/api/auto/start",
-      "specLine": 2398
+      "specLine": 2726
     },
     {
       "id": "PE POST /api/auto/stop",
@@ -831,7 +855,7 @@
       "group": "Push Cycle",
       "method": "POST",
       "path": "/api/auto/stop",
-      "specLine": 2399
+      "specLine": 2727
     },
     {
       "id": "PE PATCH /api/config",
@@ -839,7 +863,7 @@
       "group": "Configuration & Reset",
       "method": "PATCH",
       "path": "/api/config",
-      "specLine": 2481
+      "specLine": 2812
     },
     {
       "id": "PE POST /api/reset",
@@ -847,7 +871,7 @@
       "group": "Configuration & Reset",
       "method": "POST",
       "path": "/api/reset",
-      "specLine": 2482
+      "specLine": 2813
     },
     {
       "id": "PE GET /api/sources",
@@ -855,7 +879,7 @@
       "group": "Sources & Sensors",
       "method": "GET",
       "path": "/api/sources",
-      "specLine": 2543
+      "specLine": 2874
     },
     {
       "id": "PE POST /api/sources",
@@ -863,7 +887,7 @@
       "group": "Sources & Sensors",
       "method": "POST",
       "path": "/api/sources",
-      "specLine": 2544
+      "specLine": 2875
     },
     {
       "id": "PE PATCH /api/sources/:id",
@@ -871,7 +895,7 @@
       "group": "Sources & Sensors",
       "method": "PATCH",
       "path": "/api/sources/:id",
-      "specLine": 2545
+      "specLine": 2876
     },
     {
       "id": "PE DELETE /api/sources/:id",
@@ -879,7 +903,7 @@
       "group": "Sources & Sensors",
       "method": "DELETE",
       "path": "/api/sources/:id",
-      "specLine": 2546
+      "specLine": 2877
     },
     {
       "id": "PE POST /api/sources/bootstrap-from-machines",
@@ -887,7 +911,7 @@
       "group": "Sources & Sensors",
       "method": "POST",
       "path": "/api/sources/bootstrap-from-machines",
-      "specLine": 2547
+      "specLine": 2878
     },
     {
       "id": "PE GET /api/sources/contention",
@@ -895,7 +919,7 @@
       "group": "Sources & Sensors",
       "method": "GET",
       "path": "/api/sources/contention",
-      "specLine": 2548
+      "specLine": 2879
     },
     {
       "id": "PE POST /api/sensors/:sensorId",
@@ -903,7 +927,7 @@
       "group": "Sources & Sensors",
       "method": "POST",
       "path": "/api/sensors/:sensorId",
-      "specLine": 2549
+      "specLine": 2880
     },
     {
       "id": "PE POST /api/signals",
@@ -911,7 +935,7 @@
       "group": "Signals",
       "method": "POST",
       "path": "/api/signals",
-      "specLine": 2778
+      "specLine": 3177
     },
     {
       "id": "PE GET /api/machines",
@@ -919,7 +943,15 @@
       "group": "Machines Proxy",
       "method": "GET",
       "path": "/api/machines",
-      "specLine": 2784
+      "specLine": 3183
+    },
+    {
+      "id": "PE POST /api/machines/:id/mutation",
+      "layer": "PE",
+      "group": "Machines Proxy",
+      "method": "POST",
+      "path": "/api/machines/:id/mutation",
+      "specLine": 3184
     },
     {
       "id": "PE GET /api/integrations/status",
@@ -927,7 +959,7 @@
       "group": "Integrations",
       "method": "GET",
       "path": "/api/integrations/status",
-      "specLine": 2790
+      "specLine": 3190
     },
     {
       "id": "PE POST /api/integrations/completions",
@@ -935,7 +967,7 @@
       "group": "Integrations",
       "method": "POST",
       "path": "/api/integrations/completions",
-      "specLine": 2791
+      "specLine": 3191
     },
     {
       "id": "PE GET /api/integrations/ollama/status",
@@ -943,7 +975,7 @@
       "group": "Integrations",
       "method": "GET",
       "path": "/api/integrations/ollama/status",
-      "specLine": 2792
+      "specLine": 3192
     },
     {
       "id": "PE POST /api/integrations/ollama/dispatch",
@@ -951,7 +983,7 @@
       "group": "Integrations",
       "method": "POST",
       "path": "/api/integrations/ollama/dispatch",
-      "specLine": 2793
+      "specLine": 3193
     },
     {
       "id": "PE GET /api/integrations/openai/status",
@@ -959,7 +991,7 @@
       "group": "Integrations",
       "method": "GET",
       "path": "/api/integrations/openai/status",
-      "specLine": 2794
+      "specLine": 3194
     },
     {
       "id": "PE POST /api/integrations/openai/dispatch",
@@ -967,7 +999,7 @@
       "group": "Integrations",
       "method": "POST",
       "path": "/api/integrations/openai/dispatch",
-      "specLine": 2795
+      "specLine": 3195
     },
     {
       "id": "PE GET /api/integrations/acp/status",
@@ -975,7 +1007,7 @@
       "group": "Integrations",
       "method": "GET",
       "path": "/api/integrations/acp/status",
-      "specLine": 2796
+      "specLine": 3196
     },
     {
       "id": "PE POST /api/integrations/acp/dispatch",
@@ -983,7 +1015,7 @@
       "group": "Integrations",
       "method": "POST",
       "path": "/api/integrations/acp/dispatch",
-      "specLine": 2797
+      "specLine": 3197
     },
     {
       "id": "PE GET /api/integrations/healthkit/status",
@@ -991,7 +1023,7 @@
       "group": "Integrations",
       "method": "GET",
       "path": "/api/integrations/healthkit/status",
-      "specLine": 2798
+      "specLine": 3198
     },
     {
       "id": "PE POST /api/integrations/healthkit/ingest",
@@ -999,7 +1031,7 @@
       "group": "Integrations",
       "method": "POST",
       "path": "/api/integrations/healthkit/ingest",
-      "specLine": 2799
+      "specLine": 3199
     },
     {
       "id": "PE GET /api/integrations/carekit/status",
@@ -1007,7 +1039,7 @@
       "group": "Integrations",
       "method": "GET",
       "path": "/api/integrations/carekit/status",
-      "specLine": 2800
+      "specLine": 3200
     },
     {
       "id": "PE POST /api/integrations/carekit/ingest",
@@ -1015,7 +1047,7 @@
       "group": "Integrations",
       "method": "POST",
       "path": "/api/integrations/carekit/ingest",
-      "specLine": 2801
+      "specLine": 3201
     },
     {
       "id": "PE GET /api/integrations/localai/status",
@@ -1023,7 +1055,7 @@
       "group": "Integrations",
       "method": "GET",
       "path": "/api/integrations/localai/status",
-      "specLine": 2802
+      "specLine": 3202
     },
     {
       "id": "PE GET /api/integrations/localai/catalog",
@@ -1031,7 +1063,7 @@
       "group": "Integrations",
       "method": "GET",
       "path": "/api/integrations/localai/catalog",
-      "specLine": 2803
+      "specLine": 3203
     },
     {
       "id": "PE POST /api/integrations/localai/bootstrap",
@@ -1039,7 +1071,7 @@
       "group": "Integrations",
       "method": "POST",
       "path": "/api/integrations/localai/bootstrap",
-      "specLine": 2804
+      "specLine": 3204
     },
     {
       "id": "PE POST /api/integrations/localai/invoke",
@@ -1047,7 +1079,7 @@
       "group": "Integrations",
       "method": "POST",
       "path": "/api/integrations/localai/invoke",
-      "specLine": 2805
+      "specLine": 3205
     },
     {
       "id": "PE GET /api/integrations/localai/ledger",
@@ -1055,7 +1087,7 @@
       "group": "Integrations",
       "method": "GET",
       "path": "/api/integrations/localai/ledger",
-      "specLine": 2806
+      "specLine": 3206
     },
     {
       "id": "PE GET /api/dispatch/ledger",
@@ -1063,7 +1095,7 @@
       "group": "Dispatch & Triggers",
       "method": "GET",
       "path": "/api/dispatch/ledger",
-      "specLine": 2896
+      "specLine": 3296
     },
     {
       "id": "PE GET /api/dispatch/records/:id",
@@ -1071,7 +1103,7 @@
       "group": "Dispatch & Triggers",
       "method": "GET",
       "path": "/api/dispatch/records/:id",
-      "specLine": 2897
+      "specLine": 3297
     },
     {
       "id": "PE PATCH /api/dispatch/records/:id",
@@ -1079,7 +1111,7 @@
       "group": "Dispatch & Triggers",
       "method": "PATCH",
       "path": "/api/dispatch/records/:id",
-      "specLine": 2898
+      "specLine": 3298
     },
     {
       "id": "PE POST /api/dispatch/records/:id/replay",
@@ -1087,7 +1119,7 @@
       "group": "Dispatch & Triggers",
       "method": "POST",
       "path": "/api/dispatch/records/:id/replay",
-      "specLine": 2899
+      "specLine": 3299
     },
     {
       "id": "PE GET /api/triggers/status",
@@ -1095,7 +1127,23 @@
       "group": "Dispatch & Triggers",
       "method": "GET",
       "path": "/api/triggers/status",
-      "specLine": 2900
+      "specLine": 3300
+    },
+    {
+      "id": "PE POST /api/frames/requests",
+      "layer": "PE",
+      "group": "Dispatch & Triggers",
+      "method": "POST",
+      "path": "/api/frames/requests",
+      "specLine": 3441
+    },
+    {
+      "id": "PE GET /api/frames/started",
+      "layer": "PE",
+      "group": "Dispatch & Triggers",
+      "method": "GET",
+      "path": "/api/frames/started",
+      "specLine": 3442
     },
     {
       "id": "PE GET /api/mqtt/status",
@@ -1103,7 +1151,7 @@
       "group": "MQTT Bridge",
       "method": "GET",
       "path": "/api/mqtt/status",
-      "specLine": 3017
+      "specLine": 3550
     },
     {
       "id": "PE GET /api/mqtt/mappings",
@@ -1111,7 +1159,7 @@
       "group": "MQTT Bridge",
       "method": "GET",
       "path": "/api/mqtt/mappings",
-      "specLine": 3018
+      "specLine": 3551
     },
     {
       "id": "PE PUT /api/mqtt/mappings",
@@ -1119,7 +1167,7 @@
       "group": "MQTT Bridge",
       "method": "PUT",
       "path": "/api/mqtt/mappings",
-      "specLine": 3019
+      "specLine": 3552
     },
     {
       "id": "PE POST /api/mqtt/enable",
@@ -1127,7 +1175,7 @@
       "group": "MQTT Bridge",
       "method": "POST",
       "path": "/api/mqtt/enable",
-      "specLine": 3020
+      "specLine": 3553
     },
     {
       "id": "PE POST /api/mqtt/disable",
@@ -1135,7 +1183,7 @@
       "group": "MQTT Bridge",
       "method": "POST",
       "path": "/api/mqtt/disable",
-      "specLine": 3021
+      "specLine": 3554
     },
     {
       "id": "PE SSE /api/events",
@@ -1143,7 +1191,7 @@
       "group": "Streaming",
       "method": "SSE",
       "path": "/api/events",
-      "specLine": 3027
+      "specLine": 3560
     },
     {
       "id": "PE WS /ws",
@@ -1151,7 +1199,7 @@
       "group": "Streaming",
       "method": "WS",
       "path": "/ws",
-      "specLine": 3028
+      "specLine": 3561
     },
     {
       "id": "PE GET /api/isre-composition",
@@ -1159,7 +1207,7 @@
       "group": "ISRE Composition",
       "method": "GET",
       "path": "/api/isre-composition",
-      "specLine": 3037
+      "specLine": 3570
     },
     {
       "id": "PE GET /api/isre-composition/stats",
@@ -1167,7 +1215,7 @@
       "group": "ISRE Composition",
       "method": "GET",
       "path": "/api/isre-composition/stats",
-      "specLine": 3038
+      "specLine": 3571
     },
     {
       "id": "PE POST /api/isre-composition/export",
@@ -1175,7 +1223,7 @@
       "group": "ISRE Composition",
       "method": "POST",
       "path": "/api/isre-composition/export",
-      "specLine": 3039
+      "specLine": 3572
     },
     {
       "id": "RE-phase2 POST /api/runtime/snapshot",
@@ -1183,7 +1231,7 @@
       "group": "Routes",
       "method": "POST",
       "path": "/api/runtime/snapshot",
-      "specLine": 3865
+      "specLine": 5035
     },
     {
       "id": "RE-phase2 GET /api/runtime/snapshots",
@@ -1191,7 +1239,7 @@
       "group": "Routes",
       "method": "GET",
       "path": "/api/runtime/snapshots",
-      "specLine": 3866
+      "specLine": 5036
     },
     {
       "id": "RE-phase2 GET /api/runtime/snapshot/:id",
@@ -1199,7 +1247,7 @@
       "group": "Routes",
       "method": "GET",
       "path": "/api/runtime/snapshot/:id",
-      "specLine": 3867
+      "specLine": 5037
     },
     {
       "id": "RE-phase2 POST /api/runtime/restore",
@@ -1207,7 +1255,7 @@
       "group": "Routes",
       "method": "POST",
       "path": "/api/runtime/restore",
-      "specLine": 3868
+      "specLine": 5038
     },
     {
       "id": "RE-phase2 DELETE /api/runtime/snapshot/:id",
@@ -1215,7 +1263,7 @@
       "group": "Routes",
       "method": "DELETE",
       "path": "/api/runtime/snapshot/:id",
-      "specLine": 3869
+      "specLine": 5039
     },
     {
       "id": "RE-phase2 POST /api/runtime/snapshots/nearest",
@@ -1223,7 +1271,7 @@
       "group": "Routes",
       "method": "POST",
       "path": "/api/runtime/snapshots/nearest",
-      "specLine": 3870
+      "specLine": 5040
     }
   ]
 }
