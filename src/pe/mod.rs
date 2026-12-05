@@ -32,6 +32,7 @@ mod isre;
 mod localai;
 mod metrics;
 mod mqtt;
+mod mutation;
 mod push;
 mod sources;
 mod streams;
@@ -89,6 +90,8 @@ pub struct PerceptionEngine {
     /// The RE's machines by id: trigger dispatch and the OSRE fold read it.
     catalog: dispatch::MachineCatalog,
     dispatch: dispatch::Dispatch,
+    /// The machines' `mutation` Sources by machine name (#972).
+    mutations: BTreeMap<String, mutation::MutationSource>,
     /// The MQTT bridge, while one runs.
     mqtt: Option<Arc<mqtt::Bridge>>,
     /// The PE half of K-lines (RealityEngine_CI#603): one ISRE composition
@@ -122,6 +125,7 @@ impl PerceptionEngine {
             localai_ledger: localai::ledger(),
             catalog: dispatch::MachineCatalog::default(),
             dispatch: dispatch::Dispatch::default(),
+            mutations: BTreeMap::new(),
             mqtt: None,
             isre: isre::Recorder::default(),
         }
@@ -355,6 +359,7 @@ fn router(pe: SharedPe) -> Router {
         .route("/api/sensors/{sensor_id}", post(sources::sensor))
         .route("/api/signals", post(sources::signal))
         .route("/api/machines", get(sources::machines))
+        .route("/api/machines/{id}/mutation", post(mutation::accept))
         .route("/api/push", post(push::push_route))
         .route("/api/push/{id}", get(push::job))
         .route("/api/auto/start", post(push::auto_start))
@@ -490,9 +495,7 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         engine.merge_only = flag_on(Some(&merge));
     }
     let pe = Arc::new(RwLock::new(engine));
-    // The catalog is a cache of the RE's machines, and reading it changes no
-    // source membership, so it is read whatever PE_SOURCE_BOOTSTRAP says.
-    dispatch::refresh_catalog(&pe).await;
+    // No machine catalog is copied (#972): dispatch fills its cache on demand.
     if flag_on(std::env::var("PE_SOURCE_BOOTSTRAP").ok().as_deref()) {
         let summary = sources::bootstrap_from_re(&pe, &re_url).await.to_json();
         eprintln!("perception-engine: boot bootstrap {summary}");

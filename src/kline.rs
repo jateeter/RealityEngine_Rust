@@ -1260,6 +1260,43 @@ pub(crate) struct Tracker {
     baseline_set: bool,
     /// Each machine's settled pair (reading 15): absent is the zero pair.
     rest: BTreeMap<String, SettledPair>,
+    /// The last captured step's K-line delta, for the step response
+    /// (SURFACE_SPEC "The step's K-line delta", RealityEngine_CI#972).
+    pub(crate) delta: StepDelta,
+}
+
+/// One captured step's K-line delta and what asserted at it: (machine,
+/// sequence) -> K-line id. `step` is -1 until a step is captured.
+#[derive(Clone)]
+pub(crate) struct StepDelta {
+    pub(crate) step: i64,
+    pub(crate) opened: Vec<Value>,
+    pub(crate) closed: Vec<Value>,
+    pub(crate) sustain_ended: Vec<String>,
+    pub(crate) asserted: BTreeMap<(String, String), String>,
+}
+
+impl Default for StepDelta {
+    fn default() -> Self {
+        Self {
+            step: -1,
+            opened: Vec::new(),
+            closed: Vec::new(),
+            sustain_ended: Vec::new(),
+            asserted: BTreeMap::new(),
+        }
+    }
+}
+
+fn opened_json(kl: &Open, step: i64) -> Value {
+    json!({
+        "id": kl.id,
+        "focal": { "machine": kl.machine, "sequence": if kl.kind == "flow" { Value::Null } else { json!(kl.sequence) } },
+        "open": { "step": step, "reason": kl.reason },
+        "chain": kl.chain,
+        "continues": if kl.continues.is_empty() { Value::Null } else { json!(kl.continues) },
+        "fedBy": kl.fed_by,
+    })
 }
 
 impl Default for Tracker {
@@ -1285,6 +1322,7 @@ impl Default for Tracker {
             member_of: BTreeMap::new(),
             baseline_set: false,
             rest: BTreeMap::new(),
+            delta: StepDelta::default(),
         }
     }
 }
@@ -1433,6 +1471,10 @@ impl Tracker {
         }
         let k = v.step;
         self.fingerprint = v.fingerprint.clone();
+        self.delta = StepDelta {
+            step: v.step,
+            ..StepDelta::default()
+        };
 
         // Machines by corpus name, with their step results.
         let mut by_name: BTreeMap<&str, (&Machine, Option<&Value>)> = BTreeMap::new();
@@ -2120,6 +2162,7 @@ impl Tracker {
                     "format": "re-kline-event/1", "kline": t.sustain_end_of, "event": "sustain-end",
                     "through": t.sustain_through, "at": self.stamp(l, k, v.commit).json(),
                 }));
+                self.delta.sustain_ended.push(t.sustain_end_of.clone());
                 continue;
             }
             if t.is_flow {
@@ -2189,6 +2232,10 @@ impl Tracker {
             } else if self.open[t.open_index].chain.is_empty() {
                 let id = self.open[t.open_index].id.clone();
                 self.open[t.open_index].chain = self.member_of.get(&id).cloned().unwrap_or(id);
+            }
+            if t.is_new {
+                let j = opened_json(&opened[t.open_index], k);
+                self.delta.opened.push(j);
             }
             for _ in 0..t.milestones {
                 self.tick()?;
@@ -2267,6 +2314,11 @@ impl Tracker {
                     t.sustain_through,
                     true,
                 ));
+                self.delta.closed.push(json!({
+                    "id": kl.id, "outcome": t.close_outcome, "reason": Value::Null,
+                    "close": { "step": k }, "difference": t.difference.clone(),
+                    "subsumedBy": if subsumed_by.is_empty() { Value::Null } else { json!(subsumed_by) },
+                }));
                 if let Some(ci) = t.carry {
                     let c = &mut next_carries[ci];
                     c.continues = kl.id.clone();
@@ -2296,6 +2348,7 @@ impl Tracker {
                 asserted.insert((s.machine.clone(), s.sequence.clone()), s.id.clone());
             }
         }
+        self.delta.asserted = asserted.clone();
         self.ring[now_index].asserted.extend(asserted);
 
         // Keep what is still open.
@@ -2627,6 +2680,65 @@ impl Tracker {
         self.drop_dead_chains();
         self.rest.remove(machine);
         self.current.remove(machine);
+        self.persist_step(&lines)
+    }
+
+    /// A re-deployment swapped in at the boundary after the last committed
+    /// step (SURFACE_SPEC "Re-deployment", #972): the open K-lines of the
+    /// `changed` sequences (changed or removed) close `interrupted`
+    /// ("machine-redeployed") and their sustains end. A `removed` sequence's
+    /// active events leave the active list; a changed one's stay, so an
+    /// `entry` opens on them at the next step. Unchanged sequences' K-lines
+    /// continue.
+    pub(crate) fn on_machine_redeployed(
+        &mut self,
+        machine: &str,
+        changed: &BTreeSet<String>,
+        removed: &BTreeSet<String>,
+    ) -> Result<(), String> {
+        if !self.controls.capture || changed.is_empty() {
+            return Ok(());
+        }
+        let hit = |m: &str, s: &str| m == machine && changed.contains(s);
+        let mut lines = Vec::new();
+        let (mut gone, keep): (Vec<Open>, Vec<Open>) = std::mem::take(&mut self.open)
+            .into_iter()
+            .partition(|kl| hit(&kl.machine, &kl.sequence));
+        self.open = keep;
+        gone.sort_by(|a, b| (&a.sequence, a.open.step).cmp(&(&b.sequence, b.open.step)));
+        for kl in &gone {
+            let lamport = self.tick()?;
+            let close = self.stamp(lamport, self.last_step.max(0), self.last_commit);
+            self.closed.insert(
+                kl.id.clone(),
+                Closed {
+                    open_step: kl.open.step,
+                    close_step: close.step,
+                },
+            );
+            lines.push(self.build_record(
+                kl,
+                "interrupted",
+                json!("machine-redeployed"),
+                &close,
+                Value::Null,
+                "",
+                close.step,
+                true,
+            ));
+        }
+        let (ended, kept): (Vec<Sustain>, Vec<Sustain>) = std::mem::take(&mut self.sustain)
+            .into_iter()
+            .partition(|s| hit(&s.machine, &s.sequence));
+        self.sustain = kept;
+        for s in &ended {
+            lines.push(self.sustain_end(s)?);
+        }
+        self.carries.retain(|c| !hit(&c.machine, &c.sequence));
+        self.drop_dead_chains();
+        if let Some(list) = self.current.get_mut(machine) {
+            list.retain(|e| !removed.contains(&e.sequence));
+        }
         self.persist_step(&lines)
     }
 

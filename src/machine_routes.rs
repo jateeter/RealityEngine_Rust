@@ -17,6 +17,7 @@
 //!   replaces the resident machine with that copy.
 
 use super::*;
+use std::collections::BTreeSet;
 
 /// A machine as it was running when the checkpoint was taken.
 #[derive(Clone)]
@@ -203,6 +204,210 @@ fn write<T>(
 ) -> Result<T, (StatusCode, Json<Value>)> {
     let mut state = engine.write().map_err(|_| error_response(lock_error()))?;
     f(&mut state).map_err(error_response)
+}
+
+// ── Re-deployment (SURFACE_SPEC "Re-deployment", RealityEngine_CI#972) ──────
+
+fn refusal(status: StatusCode, message: impl Into<String>) -> EngineError {
+    EngineError {
+        status,
+        message: message.into(),
+    }
+}
+
+/// The machine's line hash in sha256/resident-declared-v1.
+fn declared_digest(machine: &Machine) -> String {
+    let declared = if machine.declared.is_object() {
+        machine.declared.clone()
+    } else {
+        json!({ "name": machine.name })
+    };
+    crate::kline::sha256_hex(crate::kline::jcs(&declared).as_bytes())
+}
+
+/// The forms of a machine's sequences, by id, in JCS.
+fn sequence_forms(machine: &Machine) -> BTreeMap<String, String> {
+    machine.declared["sequences"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|s| {
+            (
+                s["id"].as_str().unwrap_or_default().to_owned(),
+                crate::kline::jcs(s),
+            )
+        })
+        .collect()
+}
+
+impl Engine {
+    /// A route's :id is a machine id or its corpus name.
+    fn resolve_machine(&self, key: &str) -> Option<String> {
+        if self.machines.contains_key(key) {
+            return Some(key.to_owned());
+        }
+        self.machines
+            .values()
+            .find(|m| m.name == key)
+            .map(|m| m.id.clone())
+    }
+
+    fn prepare(&mut self, key: &str, body: &Value) -> Result<Value, EngineError> {
+        let id = self
+            .resolve_machine(key)
+            .ok_or_else(|| refusal(StatusCode::NOT_FOUND, "Machine not found"))?;
+        let live = &self.machines[&id];
+        if live.clone_of.is_some() {
+            return Err(refusal(
+                StatusCode::CONFLICT,
+                "a clone changes only through POST /api/engine/recycle/machine/:cloneId",
+            ));
+        }
+        if !body["form"].is_object() {
+            return Err(EngineError::bad_request("body needs a form"));
+        }
+        let mut next = Machine::from_json(body["form"].clone())?;
+        if next.name != live.name {
+            return Err(refusal(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "a re-deployment keeps the machine's name",
+            ));
+        }
+        if !next.raw["perceptualMapping"].is_object() {
+            return Err(EngineError::bad_request(
+                "a re-deployed machine needs a perceptualMapping",
+            ));
+        }
+        next.id = id.clone();
+        let (name, from, digest) = (
+            live.name.clone(),
+            declared_digest(live),
+            declared_digest(&next),
+        );
+        // The same notification cell as the live machine: the name is unchanged.
+        self.add_notification(&mut next);
+        let held = self.prepared.entry(id).or_default();
+        if !held.iter().any(|(d, _)| *d == digest) {
+            held.push((digest.clone(), next));
+        }
+        Ok(json!({ "success": true, "machine": name, "from": from, "digest": digest }))
+    }
+
+    fn prepared_forms(&self, key: &str) -> Result<Value, EngineError> {
+        let id = self
+            .resolve_machine(key)
+            .ok_or_else(|| refusal(StatusCode::NOT_FOUND, "Machine not found"))?;
+        let live = &self.machines[&id];
+        let cell = live
+            .buses
+            .get(&live.notification_bus)
+            .map(|((offset, _), _)| json!(offset))
+            .unwrap_or(Value::Null);
+        let digests: Vec<&String> = self
+            .prepared
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .map(|(d, _)| d)
+            .collect();
+        Ok(
+            json!({ "machine": live.name, "id": id, "notificationCell": cell, "live": declared_digest(live), "prepared": digests }),
+        )
+    }
+
+    /// The swap, under the engine's write lock, so between two steps: each
+    /// event takes its activity from the live machine by sequence and event id
+    /// (new ones at rest), the changed CESs' K-lines close, and the machine is
+    /// replaced in one assignment.
+    fn swap(&mut self, key: &str, digest: &str) -> Result<Value, EngineError> {
+        let id = self
+            .resolve_machine(key)
+            .ok_or_else(|| refusal(StatusCode::NOT_FOUND, "Machine not found"))?;
+        if digest.is_empty() {
+            return Err(EngineError::bad_request("body needs a digest"));
+        }
+        let held = self.prepared.entry(id.clone()).or_default();
+        let Some(at) = held.iter().position(|(d, _)| d == digest) else {
+            return Err(refusal(
+                StatusCode::CONFLICT,
+                format!("no prepared form {digest}"),
+            ));
+        };
+        let (_, mut next) = held.remove(at);
+        if held.is_empty() {
+            self.prepared.remove(&id);
+        }
+        let live = &self.machines[&id];
+        let (live_forms, next_forms) = (sequence_forms(live), sequence_forms(&next));
+        let removed: BTreeSet<String> = live_forms
+            .keys()
+            .filter(|s| !next_forms.contains_key(*s))
+            .cloned()
+            .collect();
+        let mut changed = removed.clone();
+        for (sid, form) in &next_forms {
+            if live_forms.get(sid).is_some_and(|f| f != form) {
+                changed.insert(sid.clone());
+            }
+        }
+        for (sid, sequence) in &mut next.sequences {
+            let old = live.sequences.get(sid);
+            for (eid, event) in &mut sequence.events {
+                match old.and_then(|o| o.events.get(eid)) {
+                    Some(o) => {
+                        event.active = o.active;
+                        event.was_just_matched = o.was_just_matched;
+                        event.predecessor_chain = o.predecessor_chain.clone();
+                    }
+                    None => {
+                        event.active = event.initial;
+                        event.was_just_matched = false;
+                        event.predecessor_chain.clear();
+                    }
+                }
+            }
+        }
+        next.source_file = live.source_file.clone();
+        next.transitions_inhibited = live.transitions_inhibited;
+        let (name, from, to) = (
+            live.name.clone(),
+            declared_digest(live),
+            declared_digest(&next),
+        );
+        if let Err(error) = self.klines.on_machine_redeployed(&name, &changed, &removed) {
+            crate::kline_failed(&mut self.klines, &error);
+        }
+        self.admit(next); // the pointer swap: one insert under the write lock
+        let swap = json!({ "machine": name, "from": from, "to": to });
+        self.pending_redeployed.push(swap.clone());
+        Ok(json!({ "success": true, "machine": name, "from": from, "to": to }))
+    }
+}
+
+pub(crate) async fn prepare(
+    State(engine): State<SharedEngine>,
+    Path(key): Path<String>,
+    body: Bytes,
+) -> Answer {
+    let body = body_of(&body).map_err(error_response)?;
+    write(&engine, |e| e.prepare(&key, &body)).map(Json)
+}
+
+pub(crate) async fn prepared(
+    State(engine): State<SharedEngine>,
+    Path(key): Path<String>,
+) -> Answer {
+    write(&engine, |e| e.prepared_forms(&key)).map(Json)
+}
+
+pub(crate) async fn swap(
+    State(engine): State<SharedEngine>,
+    Path(key): Path<String>,
+    body: Bytes,
+) -> Answer {
+    let body = body_of(&body).map_err(error_response)?;
+    let digest = body["digest"].as_str().unwrap_or_default().to_owned();
+    write(&engine, |e| e.swap(&key, &digest)).map(Json)
 }
 
 pub(crate) async fn replace(

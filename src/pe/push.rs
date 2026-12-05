@@ -17,7 +17,7 @@
 //!   job, its result once it has one. The newest 256 jobs are kept.
 //! - A push the RE refuses answers 200 with `success: false` and the error,
 //!   as C++ does: the push happened, the step did not.
-//! - The machine catalog (`GET {re}/api/machines`) is read on every push for
+//! - No machine catalog is read (option A, RealityEngine_CI#972); before #972 it was read on every push for
 //!   the OSRE fold: each mergeBatch cell's writing machine and its
 //!   `outputMergeTransformation`.
 
@@ -96,15 +96,21 @@ fn osre_fold_cells(
             continue;
         }
         let declared = op["machineName"].as_str().unwrap_or(machine_id);
-        let (name, transformation) = match catalog.get(machine_id) {
-            Some(m) => (
-                m["name"].as_str().unwrap_or(declared).to_owned(),
-                m["outputMergeTransformation"]
-                    .as_str()
-                    .unwrap_or("or")
-                    .to_owned(),
-            ),
-            None => (declared.to_owned(), "or".to_owned()),
+        // The entry carries the transformation its fold applied (SURFACE_SPEC
+        // 1.3.0, #972); an RE that predates it is read through the cache.
+        let carried = op["outputMergeTransformation"].as_str();
+        let (name, transformation) = match (carried, catalog.get(machine_id)) {
+            (Some(t), _) => (declared.to_owned(), t.to_owned()),
+            (None, cached) => match cached {
+                Some(m) => (
+                    m["name"].as_str().unwrap_or(declared).to_owned(),
+                    m["outputMergeTransformation"]
+                        .as_str()
+                        .unwrap_or("or")
+                        .to_owned(),
+                ),
+                None => (declared.to_owned(), "or".to_owned()),
+            },
         };
         let offset = op["region"]["offset"].as_f64().unwrap_or(-1.0) as i64;
         let length = op["region"]["length"].as_f64().unwrap_or(0.0) as i64;
@@ -293,9 +299,6 @@ async fn transition(pe: &SharedPe, include_machine_results: bool, only: &Value) 
         });
         (vector, state.match_algorithm, state.re_url.clone(), isre)
     };
-    // C++ reads the catalog on every push: the fold and trigger dispatch
-    // need each merge entry's machine as it is now.
-    dispatch::refresh_catalog(pe).await;
     // Every observation field, whatever the caller asked to see: machine
     // results are this engine's next input, not only part of the reply.
     let payload = json!({
@@ -311,6 +314,11 @@ async fn transition(pe: &SharedPe, include_machine_results: bool, only: &Value) 
         },
         Err(error) => return failure(pe, error),
     };
+    // The binding cache, filled for this step's governed entries (#972).
+    dispatch::fill_catalog(pe, &step).await;
+    // Step k has committed: the mutation Sources inject here, before ISRE(k+1)
+    // is presented (#972).
+    super::mutation::inject(pe).await;
     let timestamp = now_ms();
     let global_step = {
         let Ok(mut state) = pe.write() else {

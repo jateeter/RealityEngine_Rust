@@ -106,6 +106,7 @@ fn sequence_from_json(body: &Value) -> Result<Sequence, EngineError> {
         events,
         deprecated_at: String::new(),
         replaced_by: String::new(),
+        bus: String::new(),
     })
 }
 

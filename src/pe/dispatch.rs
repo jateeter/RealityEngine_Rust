@@ -27,9 +27,18 @@ use std::collections::VecDeque;
 /// The RE's machines, by id, and when they were last read.
 #[derive(Default)]
 pub(crate) struct MachineCatalog {
+    /// The binding cache (option A, RealityEngine_CI#972): one entry per
+    /// machine a governed merge entry has needed, filled on demand by
+    /// `GET {re}/api/machines/:id`, never the corpus.
     pub(crate) machines: BTreeMap<String, Value>,
-    /// Epoch ms of the last successful read; 0 = never.
+    /// Epoch ms of the last fill; 0 = never.
     pub(crate) refreshed_at: u128,
+    /// The corpus fingerprint the cache was filled under: when the step's
+    /// moves, the whole cache drops.
+    pub(crate) fingerprint: String,
+    /// Machines whose fill failed this step: their drops say nothing about
+    /// the binding (droppedCatalogCold).
+    pub(crate) failed: std::collections::BTreeSet<String>,
 }
 
 /// The dispatcher's configuration, ledger and counters.
@@ -298,6 +307,8 @@ fn asserted_label(values: &Value) -> String {
 }
 
 impl PerceptionEngine {
+    /// Fills the cache from a machine list at once (the tests' fixture).
+    #[cfg(test)]
     pub(crate) fn cache_catalog(&mut self, machines: &Value) {
         self.catalog.machines = machines["machines"]
             .as_array()
@@ -384,7 +395,6 @@ impl PerceptionEngine {
         if !self.dispatch.enabled {
             return;
         }
-        let cold = self.catalog.refreshed_at == 0;
         for op in step["mergeBatch"].as_array().into_iter().flatten() {
             if !op["governance"].is_object() {
                 self.dispatch.dropped_no_governance += 1;
@@ -398,7 +408,7 @@ impl PerceptionEngine {
                 .filter(|m| m.is_object())
                 .cloned()
             else {
-                if cold {
+                if self.catalog.failed.contains(machine_id) || self.catalog.refreshed_at == 0 {
                     self.dispatch.dropped_catalog_cold += 1;
                 } else {
                     self.dispatch.dropped_no_dispatch += 1;
@@ -579,20 +589,72 @@ impl PerceptionEngine {
     }
 }
 
-/// Read the RE's machine list into the catalog; a failed read keeps the last
-/// one (C++ `refresh_machine_catalog`).
-pub(crate) async fn refresh_catalog(pe: &SharedPe) {
+/// Fills the binding cache for `step` before the fold and dispatch read it
+/// (option A, RealityEngine_CI#972): the cache drops whole when the step's
+/// corpus fingerprint moves, then each governed merge entry's machine not yet
+/// held is read by `GET {re}/api/machines/:id`. An entry that carries no
+/// `outputMergeTransformation` (an RE that predates it) is filled too, for the
+/// fold. No catalog is copied.
+pub(crate) async fn fill_catalog(pe: &SharedPe, step: &Value) {
+    let wanted: Vec<String> = {
+        let Ok(mut state) = pe.write() else { return };
+        let fingerprint = step["corpus"]["fingerprint"].as_str().unwrap_or_default();
+        if !fingerprint.is_empty() && fingerprint != state.catalog.fingerprint {
+            state.catalog.machines.clear();
+            state.catalog.fingerprint = fingerprint.to_owned();
+        }
+        state.catalog.failed.clear();
+        let governed = state.dispatch.enabled;
+        step["mergeBatch"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|op| {
+                (governed && op["governance"].is_object())
+                    || !op["outputMergeTransformation"].is_string()
+            })
+            .filter_map(|op| op["machineId"].as_str().filter(|id| !id.is_empty()))
+            .filter(|id| !state.catalog.machines.contains_key(*id))
+            .map(str::to_owned)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    };
     let Ok(re_url) = pe.read().map(|state| state.re_url.clone()) else {
         return;
     };
-    let Ok(bytes) = client::get(&format!("{re_url}/api/machines")).await else {
-        return;
-    };
-    if let Ok(machines) = serde_json::from_slice::<Value>(&bytes)
-        && let Ok(mut state) = pe.write()
-    {
-        state.cache_catalog(&machines);
+    for id in wanted {
+        let url = format!("{re_url}/api/machines/{}", path_segment(&id));
+        let fetched = client::request(axum::http::Method::GET, &url, &[], None)
+            .await
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        let Ok(mut state) = pe.write() else { return };
+        match fetched {
+            Some(body) if body["machine"].is_object() => {
+                state.catalog.machines.insert(id, body["machine"].clone());
+                state.catalog.refreshed_at = now_ms();
+            }
+            // The RE answered and does not hold it: a no-binding drop.
+            Some(body) if body["error"].is_string() => {}
+            _ => {
+                state.catalog.failed.insert(id);
+            }
+        }
     }
+}
+
+/// One URL path segment, percent-encoded (RFC 3986 unreserved kept).
+pub(crate) fn path_segment(raw: &str) -> String {
+    raw.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
 }
 
 type Answer = Result<Json<Value>, (StatusCode, Json<Value>)>;
