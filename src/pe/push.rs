@@ -319,6 +319,8 @@ async fn transition(pe: &SharedPe, include_machine_results: bool, only: &Value) 
     // Step k has committed: the mutation Sources inject here, before ISRE(k+1)
     // is presented (#972).
     super::mutation::inject(pe).await;
+    // The step's K-line facts go to the frame starter, off the push path (#972).
+    super::starter::enqueue(&step);
     let timestamp = now_ms();
     let global_step = {
         let Ok(mut state) = pe.write() else {
