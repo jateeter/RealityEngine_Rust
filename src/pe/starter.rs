@@ -44,6 +44,12 @@ struct State {
     pending: Vec<Value>,
     last: VecDeque<Value>,
     counts: BTreeMap<&'static str, u64>,
+    /// Which K-lines are framed (owner, 2026-12-04): none by default. A K-line
+    /// is framed when, at its open, its machine (and sequence, when named) is
+    /// selected; it keeps its frame to its close.
+    selection: Vec<(String, Option<String>)>,
+    /// a delegate's selected K-lines, open
+    delegated: std::collections::BTreeSet<String>,
 }
 
 fn state() -> &'static Mutex<State> {
@@ -202,6 +208,60 @@ pub(crate) async fn set(starter: &Value, oracle: &Value) -> Result<(), EngineErr
     Ok(())
 }
 
+/// A `frameSelect` value, an array of `{machine, sequence?}`; `None` when malformed.
+fn parse_select(v: &Value) -> Option<Vec<(String, Option<String>)>> {
+    v.as_array()?
+        .iter()
+        .map(|e| {
+            let machine = e
+                .get("machine")?
+                .as_str()
+                .filter(|m| !m.is_empty())?
+                .to_owned();
+            let sequence = match e.get("sequence") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(q)) => Some(q.clone()),
+                Some(_) => return None,
+            };
+            Some((machine, sequence))
+        })
+        .collect()
+}
+
+/// Applies a `frameSelect` value (PATCH /api/config, `PE_FRAME_SELECT`).
+pub(crate) fn set_select(v: &Value) -> Result<(), EngineError> {
+    let parsed = parse_select(v).ok_or_else(|| {
+        EngineError::bad_request("frameSelect requires an array of {machine, sequence?}")
+    })?;
+    with(|s| s.selection = parsed);
+    Ok(())
+}
+
+fn select_json(s: &State) -> Value {
+    Value::Array(
+        s.selection
+            .iter()
+            .map(|(m, q)| match q {
+                Some(q) => json!({ "machine": m, "sequence": q }),
+                None => json!({ "machine": m }),
+            })
+            .collect(),
+    )
+}
+
+/// `frameSelect`, the selection in force.
+pub(crate) fn selection() -> Value {
+    with(|s| select_json(s))
+}
+
+fn selected(machine: &str, sequence: &str) -> bool {
+    with(|s| {
+        s.selection
+            .iter()
+            .any(|(m, q)| m == machine && q.as_deref().is_none_or(|q| q == sequence))
+    })
+}
+
 /// `frameStarter` and `frameOracle`, the values in force.
 pub(crate) fn config() -> (String, Value) {
     with(|s| {
@@ -274,8 +334,13 @@ async fn run_step(step: Value) {
             reason,
         );
         let id = o["id"].as_str().unwrap_or_default().to_owned();
+        // Not framed unless selected (frameSelect).
+        if !selected(machine, sequence) {
+            continue;
+        }
         if role == "delegate" {
-            delegate("opened", &fk, &id, n, &oracle_id).await;
+            with(|s| s.delegated.insert(id.clone()));
+            delegate("opened", &fk, &id, n, &oracle_id, Some((machine, sequence))).await;
             continue;
         }
         let kline = json!({
@@ -320,7 +385,9 @@ async fn run_step(step: Value) {
             .filter_map(Value::as_str)
         {
             if role == "delegate" {
-                delegate("firing", "", kid, n, &oracle_id).await;
+                if with(|s| s.delegated.contains(kid)) {
+                    delegate("firing", "", kid, n, &oracle_id, None).await;
+                }
                 continue;
             }
             let Some(fid) = with(|s| s.kline_frames.get(kid).cloned()) else {
@@ -347,6 +414,11 @@ async fn run_step(step: Value) {
         }
     }
     if role == "delegate" {
+        with(|s| {
+            for c in klines["closed"].as_array().into_iter().flatten() {
+                s.delegated.remove(c["id"].as_str().unwrap_or_default());
+            }
+        });
         return;
     }
     for c in klines["closed"].as_array().into_iter().flatten() {
@@ -368,7 +440,14 @@ async fn run_step(step: Value) {
 
 /// A delegate's request to its oracle's PE, resolved through the instance
 /// registry. Undeliverable: counted, and nothing is started.
-async fn delegate(event: &str, fk: &str, kline: &str, step: i64, oracle_id: &str) {
+async fn delegate(
+    event: &str,
+    fk: &str,
+    kline: &str,
+    step: i64,
+    oracle_id: &str,
+    focal: Option<(&str, &str)>,
+) {
     let registry = match std::env::var("RE_REGISTRY_URL") {
         Ok(url) if !url.is_empty() => send(axum::http::Method::GET, &url, None, "").await,
         _ => Value::Null,
@@ -381,7 +460,10 @@ async fn delegate(event: &str, fk: &str, kline: &str, step: i64, oracle_id: &str
         .and_then(|i| i["pe_url"].as_str())
         .map(|u| u.trim_end_matches('/').to_owned());
     if let Some(url) = pe_url {
-        let body = json!({ "key": fk, "kline": kline, "instance": re_instance().await, "step": step, "event": event });
+        let (machine, sequence) =
+            focal.map_or((Value::Null, Value::Null), |(m, q)| (json!(m), json!(q)));
+        let body = json!({ "key": fk, "kline": kline, "instance": re_instance().await, "step": step, "event": event,
+                           "machine": machine, "sequence": sequence });
         let answer = send(
             axum::http::Method::POST,
             &format!("{url}/api/frames/requests"),
@@ -439,6 +521,18 @@ async fn settle_pending() {
 pub(crate) async fn requests(body: Bytes) -> (StatusCode, Json<Value>) {
     let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let pending = json!({ "success": true, "frame": null, "verdict": "pending" });
+    // A K-line outside this oracle's own selection is untracked here, answered
+    // at once and never held as pending.
+    if let Some(machine) = body["machine"].as_str()
+        && body["event"].as_str() == Some("opened")
+        && with(|s| s.role == "oracle")
+        && !selected(machine, body["sequence"].as_str().unwrap_or_default())
+    {
+        return (
+            StatusCode::OK,
+            Json(json!({ "success": true, "frame": null, "verdict": "untracked" })),
+        );
+    }
     let found = with(|s| {
         if s.role != "oracle" {
             return Err((
@@ -470,6 +564,7 @@ pub(crate) async fn started() -> Json<Value> {
             "role": s.role,
             "oracle": if s.oracle.is_empty() { Value::Null } else { json!(s.oracle) },
             "pending": s.pending.len(),
+            "select": select_json(s),
             "last": s.last.iter().cloned().collect::<Vec<_>>(),
         });
         for name in COUNTS {

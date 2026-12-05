@@ -325,6 +325,9 @@ async fn config(State(pe): State<SharedPe>, body: Bytes) -> Answer {
     let body = body_of(&body)?;
     // The frame starter (#972), applied first and outside the lock: its self
     // check asks the RE for its instance. A refusal changes nothing.
+    if !body["frameSelect"].is_null() {
+        starter::set_select(&body["frameSelect"]).map_err(error_response)?;
+    }
     if !body["frameStarter"].is_null() || !body["frameOracle"].is_null() {
         starter::set(&body["frameStarter"], &body["frameOracle"])
             .await
@@ -336,6 +339,7 @@ async fn config(State(pe): State<SharedPe>, body: Bytes) -> Answer {
     let (role, oracle) = starter::config();
     answer["frameStarter"] = json!(role);
     answer["frameOracle"] = oracle;
+    answer["frameSelect"] = starter::selection();
     Ok(Json(answer))
 }
 
@@ -517,6 +521,18 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     // The frame starter's RE and its role at boot (PE_FRAME_STARTER,
     // PE_FRAME_ORACLE); off unless configured (#972).
     starter::set_re_url(&re_url);
+    if let Ok(sel) = std::env::var("PE_FRAME_SELECT")
+        && !sel.is_empty()
+    {
+        let applied = serde_json::from_str::<Value>(&sel)
+            .ok()
+            .is_some_and(|v| starter::set_select(&v).is_ok());
+        if !applied {
+            eprintln!(
+                "frame starter: PE_FRAME_SELECT refused: an array of {{machine, sequence?}} is required"
+            );
+        }
+    }
     if let Ok(role) = std::env::var("PE_FRAME_STARTER")
         && !role.is_empty()
     {

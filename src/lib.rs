@@ -6233,7 +6233,7 @@ mod tests {
                 // starter (#972) in force.
                 json!({ "success": true, "matchAlgorithm": "equals",
                         "isreCapture": false, "isreStoreMaxBytes": 2147483648_u64,
-                        "frameStarter": "off", "frameOracle": null })
+                        "frameStarter": "off", "frameOracle": null, "frameSelect": [] })
             )
         );
         // The exact name only, as C++ reads it; a non-string is ignored.
