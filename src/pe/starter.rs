@@ -287,7 +287,9 @@ pub(crate) fn config() -> (String, Value) {
 /// switch-off.
 pub(crate) fn enqueue(step: &Value) {
     with(|s| {
-        if s.role == "off" && s.kline_frames.is_empty() && s.delegated.is_empty() {
+        // Queued steps may still open frames, so a step is skipped only when
+        // nothing is open and nothing is queued.
+        if s.role == "off" && s.kline_frames.is_empty() && s.delegated.is_empty() && s.queued == 0 {
             return;
         }
         let chosen: Vec<Value> = if s.role == "off" {
