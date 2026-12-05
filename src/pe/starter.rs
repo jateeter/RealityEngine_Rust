@@ -50,6 +50,11 @@ struct State {
     selection: Vec<(String, Option<String>)>,
     /// a delegate's selected K-lines, open
     delegated: std::collections::BTreeSet<String>,
+    /// frame id -> the key that opened it: a frame is followed to its close
+    /// with it, whatever the role or the selection does after (owner, 2026-12-04).
+    frame_keys: BTreeMap<String, String>,
+    /// steps queued or in progress
+    queued: usize,
 }
 
 fn state() -> &'static Mutex<State> {
@@ -200,6 +205,7 @@ pub(crate) async fn set(starter: &Value, oracle: &Value) -> Result<(), EngineErr
             tokio::spawn(async move {
                 while let Some(step) = rx.recv().await {
                     run_step(step).await;
+                    with(|s| s.queued = s.queued.saturating_sub(1));
                 }
             });
         }
@@ -274,19 +280,55 @@ pub(crate) fn config() -> (String, Value) {
     })
 }
 
-/// The step's K-line facts, queued for the starter (#972).
+/// The step's K-line facts, queued for the starter (#972), with the role, the
+/// oracle and which opened K-lines are selected taken now: a K-line's frame is
+/// decided at its open, however late the queue reaches it. Off with nothing
+/// open, nothing is queued; open frames are followed to their close after a
+/// switch-off.
 pub(crate) fn enqueue(step: &Value) {
     with(|s| {
-        if s.role == "off" {
+        if s.role == "off" && s.kline_frames.is_empty() && s.delegated.is_empty() {
             return;
         }
-        if let Some(tx) = &s.sender {
-            let _ = tx.send(json!({
-                "stepNumber": step["stepNumber"], "corpus": step["corpus"],
-                "klines": step["klines"], "mergeBatch": step["mergeBatch"],
-            }));
+        let chosen: Vec<Value> = if s.role == "off" {
+            vec![]
+        } else {
+            step["klines"]["opened"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|o| {
+                    let m = o["focal"]["machine"].as_str().unwrap_or_default();
+                    let q = o["focal"]["sequence"].as_str().unwrap_or_default();
+                    s.selection
+                        .iter()
+                        .any(|(sm, sq)| sm == m && sq.as_deref().is_none_or(|sq| sq == q))
+                })
+                .map(|o| o["id"].clone())
+                .collect()
+        };
+        if let Some(tx) = &s.sender
+            && tx
+                .send(json!({
+                    "stepNumber": step["stepNumber"], "corpus": step["corpus"],
+                    "klines": step["klines"], "mergeBatch": step["mergeBatch"],
+                    "role": s.role, "oracle": s.oracle, "selected": chosen,
+                }))
+                .is_ok()
+        {
+            s.queued += 1;
         }
     });
+}
+
+/// A lifecycle refusal of a firing, resume or close: counted and logged.
+fn refused(what: &str, fid: &str, answer: &Value) {
+    let text = answer.to_string();
+    eprintln!(
+        "frame starter: {what} {fid} refused: {}",
+        &text[..text.len().min(300)]
+    );
+    count("errors");
 }
 
 async fn machine_id(name: &str) -> String {
@@ -309,9 +351,16 @@ async fn machine_id(name: &str) -> String {
 }
 
 async fn run_step(step: Value) {
-    let (role, oracle_id) = with(|s| (s.role.clone(), s.oracle.clone()));
+    let role = step["role"].as_str().unwrap_or("off").to_owned();
+    let oracle_id = step["oracle"].as_str().unwrap_or_default().to_owned();
+    let chosen: std::collections::BTreeSet<&str> = step["selected"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
     let klines = &step["klines"];
-    if role == "off" || !klines.is_object() {
+    if !klines.is_object() {
         return;
     }
     let instance = re_instance().await;
@@ -322,7 +371,12 @@ async fn run_step(step: Value) {
         _ => String::new(),
     };
     let n = step["stepNumber"].as_i64().unwrap_or(0);
+    // New frames: only K-lines selected at their open, and only while on.
     for o in klines["opened"].as_array().into_iter().flatten() {
+        let id = o["id"].as_str().unwrap_or_default().to_owned();
+        if role == "off" || !chosen.contains(id.as_str()) {
+            continue;
+        }
         let machine = o["focal"]["machine"].as_str().unwrap_or_default();
         let sequence = o["focal"]["sequence"].as_str().unwrap_or_default();
         let reason = o["open"]["reason"].as_str().unwrap_or("departure");
@@ -333,11 +387,6 @@ async fn run_step(step: Value) {
             o["open"]["step"].as_i64().unwrap_or(0),
             reason,
         );
-        let id = o["id"].as_str().unwrap_or_default().to_owned();
-        // Not framed unless selected (frameSelect).
-        if !selected(machine, sequence) {
-            continue;
-        }
         if role == "delegate" {
             with(|s| s.delegated.insert(id.clone()));
             delegate("opened", &fk, &id, n, &oracle_id, Some((machine, sequence))).await;
@@ -357,6 +406,7 @@ async fn run_step(step: Value) {
         with(|s| match f["frameId"].as_str() {
             Some(fid) => {
                 s.kline_frames.insert(id.clone(), fid.to_owned());
+                s.frame_keys.insert(fid.to_owned(), key.clone());
                 if role == "oracle" {
                     s.key_frames.insert(fk.clone(), fid.to_owned());
                 }
@@ -373,7 +423,8 @@ async fn run_step(step: Value) {
     if role == "oracle" {
         settle_pending().await;
     }
-    // A governed firing: each K-line that asserted it.
+    // A governed firing of a K-line this PE follows: recorded, and k0 resumed
+    // at the frame's first, with the key that opened it.
     for op in step["mergeBatch"].as_array().into_iter().flatten() {
         if !op["governance"].is_object() {
             continue;
@@ -384,56 +435,72 @@ async fn run_step(step: Value) {
             .flatten()
             .filter_map(Value::as_str)
         {
-            if role == "delegate" {
-                if with(|s| s.delegated.contains(kid)) {
+            let (delegated, framed) = with(|s| {
+                let framed = s.kline_frames.get(kid).map(|fid| {
+                    let fkey = s.frame_keys.get(fid).cloned().unwrap_or_default();
+                    (fid.clone(), fkey)
+                });
+                (s.delegated.contains(kid), framed)
+            });
+            if delegated {
+                if role == "delegate" {
                     delegate("firing", "", kid, n, &oracle_id, None).await;
                 }
                 continue;
             }
-            let Some(fid) = with(|s| s.kline_frames.get(kid).cloned()) else {
+            let Some((fid, fkey)) = framed else {
                 continue;
             };
             let fired = lifecycle(
                 &format!("/klines/frames/{fid}/firings"),
                 json!({ "step": n, "op": op }),
-                &key,
+                &fkey,
             )
             .await;
+            if !fired["revision"].is_string() {
+                refused("firing", &fid, &fired);
+                continue;
+            }
             // k0 is resumed once, at the frame's first firing; later firings are recorded only.
-            if fired["revision"].is_string() && fired["frame"]["firings"].as_i64() == Some(1) {
-                let resumed = lifecycle(
-                    &format!("/frames/{fid}/continuations/k0/resume"),
-                    json!({ "generation": 1 }),
-                    &key,
-                )
-                .await;
-                if resumed["outcome"].is_string() {
-                    count("resumed");
-                }
+            if fired["frame"]["firings"].as_i64() != Some(1) {
+                continue;
+            }
+            let resumed = lifecycle(
+                &format!("/frames/{fid}/continuations/k0/resume"),
+                json!({ "generation": 1 }),
+                &fkey,
+            )
+            .await;
+            if resumed["outcome"].is_string() {
+                count("resumed");
+            } else {
+                refused("resume", &fid, &resumed);
             }
         }
     }
-    if role == "delegate" {
-        with(|s| {
-            for c in klines["closed"].as_array().into_iter().flatten() {
-                s.delegated.remove(c["id"].as_str().unwrap_or_default());
-            }
-        });
-        return;
-    }
+    // A close of a K-line this PE follows, whatever the role is now.
     for c in klines["closed"].as_array().into_iter().flatten() {
         let id = c["id"].as_str().unwrap_or_default();
-        let Some(fid) = with(|s| s.kline_frames.remove(id)) else {
+        let followed = with(|s| {
+            if s.delegated.remove(id) {
+                return None;
+            }
+            let fid = s.kline_frames.remove(id)?;
+            let fkey = s.frame_keys.remove(&fid).unwrap_or_default();
+            Some((fid, fkey))
+        });
+        let Some((fid, fkey)) = followed else {
             continue;
         };
         let body = json!({
             "outcome": c["outcome"], "reason": c["reason"], "step": c["close"]["step"],
             "difference": c["difference"], "subsumedBy": c["subsumedBy"],
         });
-        if lifecycle(&format!("/klines/frames/{fid}/close"), body, &key).await["outcome"]
-            .is_string()
-        {
+        let answer = lifecycle(&format!("/klines/frames/{fid}/close"), body, &fkey).await;
+        if answer["outcome"].is_string() {
             count("closed");
+        } else {
+            refused("close", &fid, &answer);
         }
     }
 }
@@ -565,6 +632,8 @@ pub(crate) async fn started() -> Json<Value> {
             "oracle": if s.oracle.is_empty() { Value::Null } else { json!(s.oracle) },
             "pending": s.pending.len(),
             "select": select_json(s),
+            "queued": s.queued,
+            "open": s.kline_frames.len(),
             "last": s.last.iter().cloned().collect::<Vec<_>>(),
         });
         for name in COUNTS {
