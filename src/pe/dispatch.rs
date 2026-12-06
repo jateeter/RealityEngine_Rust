@@ -33,9 +33,6 @@ pub(crate) struct MachineCatalog {
     pub(crate) machines: BTreeMap<String, Value>,
     /// Epoch ms of the last fill; 0 = never.
     pub(crate) refreshed_at: u128,
-    /// The corpus fingerprint the cache was filled under: when the step's
-    /// moves, the whole cache drops.
-    pub(crate) fingerprint: String,
     /// Machines whose fill failed this step: their drops say nothing about
     /// the binding (droppedCatalogCold).
     pub(crate) failed: std::collections::BTreeSet<String>,
@@ -590,18 +587,25 @@ impl PerceptionEngine {
 }
 
 /// Fills the binding cache for `step` before the fold and dispatch read it
-/// (option A, RealityEngine_CI#972): the cache drops whole when the step's
-/// corpus fingerprint moves, then each governed merge entry's machine not yet
-/// held is read by `GET {re}/api/machines/:id`. An entry that carries no
-/// `outputMergeTransformation` (an RE that predates it) is filled too, for the
-/// fold. No catalog is copied.
+/// (option A, RealityEngine_CI#972): keep cached entries until invalidated per
+/// machine (mutation swap or `step["redeployed"]`), then each governed merge
+/// entry's machine not yet held is read by `GET {re}/api/machines/:id`. An
+/// entry that carries no `outputMergeTransformation` (an RE that predates it)
+/// is filled too, for the fold. No catalog is copied.
 pub(crate) async fn fill_catalog(pe: &SharedPe, step: &Value) {
     let wanted: Vec<String> = {
         let Ok(mut state) = pe.write() else { return };
-        let fingerprint = step["corpus"]["fingerprint"].as_str().unwrap_or_default();
-        if !fingerprint.is_empty() && fingerprint != state.catalog.fingerprint {
-            state.catalog.machines.clear();
-            state.catalog.fingerprint = fingerprint.to_owned();
+        if let Some(entries) = step["redeployed"].as_array() {
+            let names: std::collections::BTreeSet<&str> = entries
+                .iter()
+                .filter_map(|e| e["machine"].as_str().filter(|s| !s.is_empty()))
+                .collect();
+            if !names.is_empty() {
+                state.catalog.machines.retain(|id, m| {
+                    !names.contains(id.as_str())
+                        && m["name"].as_str().is_none_or(|n| !names.contains(n))
+                });
+            }
         }
         state.catalog.failed.clear();
         let governed = state.dispatch.enabled;
