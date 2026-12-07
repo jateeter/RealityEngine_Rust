@@ -2651,19 +2651,6 @@ mod tests {
         );
         assert_eq!(d_ask["status"], "parked");
 
-        let tls_fail = svc.dispatch_a2a_with_transport::<fn(&str, &[(&str, &str)], &Value) -> Result<Value, String>>(
-            &json!({"dispatchId": "disp-tls-fail", "agentId": "localLangChainStack", "targetUrl": "http://127.0.0.1:8090"}),
-            None,
-            None,
-        );
-        assert_eq!(tls_fail["status"], "failed");
-        assert!(
-            tls_fail["error"]
-                .as_str()
-                .unwrap_or("")
-                .contains("tls_profile_violation")
-        );
-
         let mut hdrs = HeaderMap::new();
         hdrs.insert("a2a-version", "1.0".parse().unwrap());
         hdrs.insert("a2a-extensions", RE_EXTENSION_URI.parse().unwrap());
@@ -2708,3 +2695,7 @@ mod tests {
         assert_eq!(st["agbom"]["mcpWrapped"], true);
     }
 }
+
+#[cfg(test)]
+#[path = "test_a2a_transport.rs"]
+mod transport_tests;
