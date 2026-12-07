@@ -54,6 +54,13 @@ fn hook_allowed_dispositions(hook: &str) -> Option<&'static [&'static str]> {
         "steps/agentResponse" => Some(&["allow", "deny"]),
         "steps/memoryStore" => Some(&["allow", "deny"]),
         "steps/turnEnd" | "steps/sessionEnd" => Some(&["allow"]),
+        "protocols/MCP/initialize"
+        | "protocols/MCP/resources/list"
+        | "protocols/MCP/resources/read"
+        | "protocols/MCP/prompts/list"
+        | "protocols/MCP/prompts/get"
+        | "protocols/MCP/notifications/resources/updated"
+        | "protocols/MCP/notifications/progress" => Some(&["allow", "deny", "ask"]),
         _ => None,
     }
 }
@@ -715,6 +722,19 @@ pub fn default_policy() -> Value {
                     "disposition": "ask",
                     "reason": "requires-distinct-approver",
                 },
+            },
+            {
+                "id": "ask-trigger-approval",
+                "hook": "steps/agentTrigger",
+                "when": {
+                    "field": "extension.dispatch.requiresApproval",
+                    "op": "eq",
+                    "value": true,
+                },
+                "then": {
+                    "disposition": "ask",
+                    "reason": "requires-distinct-approver",
+                },
             }
         ],
     })
@@ -728,6 +748,7 @@ pub struct A2AService {
     enabled: bool,
     directory_path: String,
     directory_agent_count: usize,
+    directory_agents: HashMap<String, Value>,
     policy: Option<Value>,
     policy_error: Option<String>,
     policy_digest: Option<String>,
@@ -739,7 +760,18 @@ pub struct A2AService {
     tasks: HashMap<String, Value>,
     task_order: VecDeque<String>,
     sequence_counter: u64,
+    dispatches_total: u64,
+    dispatches_delivered: u64,
+    dispatches_parked: u64,
+    dispatches_failed: u64,
+    ingress_total: u64,
+    ingress_committed: u64,
+    mcp_calls_total: u64,
 }
+
+pub type DispatchStatusCallback<'a> = &'a mut dyn FnMut(&str, &str);
+pub type McpExecutor<'a> = &'a dyn Fn(&str, &Value) -> Value;
+pub type CommitIngressCallback<'a> = &'a mut dyn FnMut(&Value, &Value);
 
 impl A2AService {
     pub fn from_environment(instance_uuid: String, listen_port: u16) -> Self {
@@ -807,14 +839,13 @@ impl A2AService {
                     .filter(|s| !s.is_empty())
             })
             .unwrap_or_else(|| "config/integrations.json".to_owned());
-        let directory_agent_count = Self::count_directory(&dir_path);
-
-        Self {
+        let mut svc = Self {
             instance_uuid,
             listen_port,
             enabled,
             directory_path: dir_path,
-            directory_agent_count,
+            directory_agent_count: 0,
+            directory_agents: HashMap::new(),
             policy,
             policy_error,
             policy_digest: policy_digest_val,
@@ -826,24 +857,93 @@ impl A2AService {
             tasks: HashMap::new(),
             task_order: VecDeque::new(),
             sequence_counter: 0,
-        }
+            dispatches_total: 0,
+            dispatches_delivered: 0,
+            dispatches_parked: 0,
+            dispatches_failed: 0,
+            ingress_total: 0,
+            ingress_committed: 0,
+            mcp_calls_total: 0,
+        };
+        svc.load_directory(None);
+        svc
     }
 
-    fn count_directory(path: &str) -> usize {
-        let Ok(raw) = std::fs::read_to_string(path) else {
-            return 0;
+    #[allow(dead_code)]
+    pub fn load_directory(&mut self, override_path: Option<&str>) {
+        if let Some(p) = override_path.filter(|s| !s.is_empty()) {
+            self.directory_path = p.to_owned();
+        }
+        self.directory_agents.clear();
+        self.directory_agent_count = 0;
+        let Ok(raw) = std::fs::read_to_string(&self.directory_path) else {
+            return;
         };
         let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
-            return 0;
+            return;
         };
+        if let Some(agents) = doc
+            .get("a2a")
+            .and_then(|a| a.get("agents"))
+            .and_then(Value::as_object)
+        {
+            for (k, v) in agents {
+                if !k.is_empty() && v.is_object() {
+                    self.directory_agents.insert(k.clone(), v.clone());
+                }
+            }
+        }
         if let Some(obj) = doc.get("a2aAgents").and_then(Value::as_object) {
-            obj.len()
+            for (k, v) in obj {
+                if !k.is_empty() && v.is_object() {
+                    self.directory_agents
+                        .entry(k.clone())
+                        .or_insert_with(|| v.clone());
+                }
+            }
         } else if let Some(arr) = doc.get("a2aAgents").and_then(Value::as_array) {
-            arr.len()
-        } else if let Some(arr) = doc.get("integrations").and_then(Value::as_array) {
-            arr.len()
+            for item in arr {
+                let key = item
+                    .get("agentId")
+                    .or_else(|| item.get("id"))
+                    .or_else(|| item.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !key.is_empty() {
+                    self.directory_agents
+                        .entry(key.to_owned())
+                        .or_insert_with(|| item.clone());
+                }
+            }
+        }
+        if let Some(arr) = doc.get("integrations").and_then(Value::as_array) {
+            for item in arr {
+                let typ = item.get("type").and_then(Value::as_str).unwrap_or("");
+                let proto = item.get("protocol").and_then(Value::as_str).unwrap_or("");
+                let a2a_block = item.get("a2a").filter(|v| v.is_object());
+                let key = item
+                    .get("a2aAgentId")
+                    .or_else(|| item.get("agentId"))
+                    .or_else(|| item.get("id"))
+                    .or_else(|| item.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !key.is_empty() && (typ == "a2a" || proto == "a2a" || a2a_block.is_some()) {
+                    self.directory_agents
+                        .entry(key.to_owned())
+                        .or_insert_with(|| a2a_block.unwrap_or(item).clone());
+                }
+            }
+        }
+        self.directory_agent_count = self.directory_agents.len();
+    }
+
+    #[allow(dead_code)]
+    pub fn resolve_agent(&self, agent_id: &str) -> Option<&Value> {
+        if agent_id.is_empty() {
+            None
         } else {
-            0
+            self.directory_agents.get(agent_id)
         }
     }
 
@@ -883,6 +983,8 @@ impl A2AService {
     }
 
     pub fn status_json(&self) -> Value {
+        let mut agents: Vec<&str> = self.directory_agents.keys().map(String::as_str).collect();
+        agents.sort_unstable();
         json!({
             "participation": if self.enabled { "active" } else { "not-active" },
             "enabled": self.enabled,
@@ -894,8 +996,25 @@ impl A2AService {
             "directory": {
                 "path": self.directory_path,
                 "agentCount": self.directory_agent_count,
+                "agents": agents,
             },
             "openSessions": self.session_chains.len(),
+            "telemetry": {
+                "dispatchesTotal": self.dispatches_total,
+                "dispatchesDelivered": self.dispatches_delivered,
+                "dispatchesParked": self.dispatches_parked,
+                "dispatchesFailed": self.dispatches_failed,
+                "ingressTotal": self.ingress_total,
+                "ingressCommitted": self.ingress_committed,
+                "mcpCallsTotal": self.mcp_calls_total,
+            },
+            "agbom": {
+                "reA2aVersion": RE_A2A_VERSION,
+                "a2aVersion": A2A_VERSION,
+                "acsVersion": ACS_VERSION,
+                "mcpWrapped": true,
+                "tlsProfile": "TLSv1.3",
+            },
             "instanceUuid": self.instance_uuid,
         })
     }
@@ -1065,6 +1184,7 @@ impl A2AService {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
+        self.ingress_total += 1;
         self.sequence_counter += 1;
         let seq = self.sequence_counter;
         let clock = json!({ "instance": self.instance_uuid, "lamport": seq, "step": seq });
@@ -1097,10 +1217,541 @@ impl A2AService {
         )
     }
 
+    fn validate_frame_profile(ext: &Value) -> Option<&'static str> {
+        let profile = ext.get("profile");
+        let has_frame_profile = match profile {
+            Some(Value::String(s)) => s == "frame",
+            Some(Value::Array(arr)) => arr.iter().any(|v| v.as_str() == Some("frame")),
+            _ => false,
+        };
+        if !has_frame_profile && ext.get("frame").is_none() {
+            return None;
+        }
+        let Some(frame) = ext.get("frame").and_then(Value::as_object) else {
+            return Some("frame extension profile requires extension.frame object");
+        };
+        let asset_id = frame.get("assetId").and_then(Value::as_str).unwrap_or("");
+        let cont_id = frame
+            .get("continuation")
+            .and_then(|c| c.get("continuationId"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if asset_id.is_empty() || cont_id.is_empty() {
+            return Some(
+                "frame extension profile requires frame.assetId and frame.continuation.continuationId",
+            );
+        }
+        None
+    }
+
+    fn extract_commit_values(msg: &Value) -> Option<Value> {
+        let parts = msg.get("parts")?.as_array()?;
+        for p in parts {
+            if let Some(vals) = p
+                .get("data")
+                .and_then(|d| d.get("values"))
+                .filter(|v| v.is_object())
+            {
+                return Some(vals.clone());
+            }
+        }
+        None
+    }
+
+    fn tls_profile_active() -> bool {
+        if std::env::var("RE_TLS")
+            .map(|v| v.trim().eq_ignore_ascii_case("on"))
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        std::env::var("RE_TLS_CA")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+            || std::env::var("RE_TLS_CERT")
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false)
+    }
+
+    #[allow(dead_code)]
+    pub fn prepare_dispatch(&mut self, request: &Value) -> Result<Value, Value> {
+        if !request.is_object() {
+            self.dispatches_total += 1;
+            self.dispatches_failed += 1;
+            return Err(
+                json!({ "status": "failed", "error": "dispatch request must be a JSON object" }),
+            );
+        }
+        let agent_id = request
+            .get("agentId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let req_target_url = request
+            .get("targetUrl")
+            .or_else(|| request.get("url"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("")
+            .to_owned();
+        let skill = request
+            .get("skill")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("perception-dispatch")
+            .to_owned();
+        let session_id = request
+            .get("contextId")
+            .or_else(|| request.get("sessionId"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default")
+            .to_owned();
+        let preparer = request
+            .get("preparer")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.instance_uuid)
+            .to_owned();
+        let requires_approval = request
+            .get("requiresApproval")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let attempt = request
+            .get("attempt")
+            .and_then(Value::as_u64)
+            .filter(|&a| a > 0)
+            .unwrap_or(1);
+
+        let agent_meta = self.resolve_agent(&agent_id).cloned();
+        let target_url = if !req_target_url.is_empty() {
+            req_target_url
+        } else {
+            agent_meta
+                .as_ref()
+                .and_then(|m| m.get("url"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned()
+        };
+
+        self.dispatches_total += 1;
+        self.sequence_counter += 1;
+        let seq = self.sequence_counter;
+        let dispatch_id = request
+            .get("dispatchId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("disp-{seq}"));
+        let now = now_ms() as i64;
+        let clock = json!({ "instance": self.instance_uuid, "lamport": seq, "step": seq });
+        let ext_disp = json!({
+            "dispatchId": dispatch_id,
+            "preparer": preparer,
+            "requiresApproval": requires_approval,
+            "agentId": agent_id,
+            "skill": skill,
+            "instanceUuid": self.instance_uuid,
+        });
+        let eval_payload = json!({
+            "request": {
+                "requestId": format!("trig-{dispatch_id}-{attempt}"),
+                "sessionId": session_id,
+                "nonce": request.get("nonce").and_then(Value::as_str).unwrap_or(""),
+                "timestampMs": now,
+            },
+            "caller": request.get("caller").filter(|v| v.is_object()).cloned().unwrap_or(json!({ "service": "perception-engine" })),
+            "extension": { "dispatch": ext_disp },
+        });
+        let (decision, _) = evaluate_policy(
+            self.policy.as_ref(),
+            "steps/agentTrigger",
+            &eval_payload,
+            Some(&clock),
+            None,
+            Some(now),
+            30_000,
+            86_400_000,
+            None,
+        );
+        let audit_entry = self.append_session_audit(
+            &session_id,
+            "steps/agentTrigger",
+            &eval_payload,
+            &decision,
+            &clock,
+        );
+        let disposition = decision
+            .get("disposition")
+            .and_then(Value::as_str)
+            .unwrap_or("deny");
+        if disposition == "ask" {
+            let ask_id = format!("ask-{seq}");
+            self.asks.insert(
+                ask_id.clone(),
+                json!({
+                    "askId": ask_id,
+                    "dispatchId": dispatch_id,
+                    "sessionId": session_id,
+                    "hook": "steps/agentTrigger",
+                    "reason": decision.get("reason").cloned().unwrap_or(json!("")),
+                    "requestHash": audit_entry.get("requestHash").cloned().unwrap_or(Value::Null),
+                    "policyDigest": decision.get("policyDigest").cloned().unwrap_or(Value::Null),
+                    "preparer": preparer,
+                    "status": "pending",
+                }),
+            );
+            self.ask_order.push_back(ask_id.clone());
+            while self.ask_order.len() > 256 {
+                if let Some(old) = self.ask_order.pop_front() {
+                    self.asks.remove(&old);
+                }
+            }
+            self.dispatches_parked += 1;
+            return Err(json!({
+                "status": "parked",
+                "dispatchId": dispatch_id,
+                "askId": ask_id,
+                "decision": decision,
+                "audit": audit_entry,
+            }));
+        }
+        if disposition == "defer" {
+            self.dispatches_parked += 1;
+            return Err(json!({
+                "status": "parked",
+                "dispatchId": dispatch_id,
+                "decision": decision,
+                "audit": audit_entry,
+            }));
+        }
+        if disposition == "deny" {
+            self.dispatches_failed += 1;
+            return Err(json!({
+                "status": "failed",
+                "dispatchId": dispatch_id,
+                "error": "policy_denied",
+                "decision": decision,
+                "audit": audit_entry,
+            }));
+        }
+
+        if target_url.is_empty() {
+            self.dispatches_failed += 1;
+            return Err(json!({
+                "status": "failed",
+                "dispatchId": dispatch_id,
+                "error": "missing_target_url",
+                "audit": audit_entry,
+            }));
+        }
+
+        let agent_mtls = agent_meta
+            .as_ref()
+            .and_then(|m| m.get("mtls"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let tls_required = Self::tls_profile_active() || agent_mtls;
+        if tls_required && !target_url.to_ascii_lowercase().starts_with("https://") {
+            self.dispatches_failed += 1;
+            return Err(json!({
+                "status": "failed",
+                "dispatchId": dispatch_id,
+                "error": "tls_profile_violation: HTTPS required when RE_TLS=on or mtls=true",
+                "audit": audit_entry,
+            }));
+        }
+
+        let message_id = format!("re:{}:{dispatch_id}:{attempt}", self.instance_uuid);
+        let parts = request
+            .get("parts")
+            .filter(|v| v.is_array())
+            .cloned()
+            .or_else(|| request.get("payload").map(|p| json!([{ "data": p }])))
+            .unwrap_or_else(|| json!([]));
+        let rpc = json!({
+            "jsonrpc": "2.0",
+            "id": message_id,
+            "method": "message/send",
+            "params": {
+                "message": {
+                    "messageId": message_id,
+                    "contextId": session_id,
+                    "role": "user",
+                    "parts": parts,
+                    "metadata": {
+                        RE_EXTENSION_URI: {
+                            "dispatch": {
+                                "dispatchId": dispatch_id,
+                                "preparer": preparer,
+                                "instanceUuid": self.instance_uuid,
+                                "agentId": agent_id,
+                                "skill": skill,
+                            },
+                            "context": { "scope": "dispatch", "contextId": session_id },
+                        }
+                    }
+                }
+            }
+        });
+        Ok(json!({
+            "dispatchId": dispatch_id,
+            "sessionId": session_id,
+            "messageId": message_id,
+            "targetUrl": target_url,
+            "tlsRequired": tls_required,
+            "rpc": rpc,
+            "audit": audit_entry,
+        }))
+    }
+
+    #[allow(dead_code)]
+    pub fn finish_dispatch(
+        &mut self,
+        prepared: &Value,
+        resp_result: Result<Value, String>,
+    ) -> (Value, Option<(String, String)>) {
+        let dispatch_id = prepared
+            .get("dispatchId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let session_id = prepared
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .unwrap_or("default")
+            .to_owned();
+        let message_id = prepared
+            .get("messageId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let target_url = prepared
+            .get("targetUrl")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let rpc = prepared.get("rpc").cloned().unwrap_or(json!({}));
+
+        let resp_json = match resp_result {
+            Ok(v) => v,
+            Err(err) => {
+                self.dispatches_failed += 1;
+                return (
+                    json!({
+                        "status": "failed",
+                        "dispatchId": dispatch_id,
+                        "messageId": message_id,
+                        "targetUrl": target_url,
+                        "error": format!("transport_error: {err}"),
+                        "audit": prepared.get("audit").cloned().unwrap_or(Value::Null),
+                    }),
+                    Some((dispatch_id, "failed".to_owned())),
+                );
+            }
+        };
+
+        let has_rpc_err = resp_json.get("error").is_some_and(|e| !e.is_null());
+        let state_str = resp_json
+            .get("result")
+            .and_then(|r| r.get("task"))
+            .and_then(|t| t.get("status"))
+            .and_then(|s| s.get("state"))
+            .or_else(|| {
+                resp_json
+                    .get("result")
+                    .and_then(|r| r.get("status"))
+                    .and_then(|s| s.get("state"))
+            })
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let mapped_status = if has_rpc_err
+            || matches!(
+                state_str,
+                "TASK_STATE_FAILED" | "TASK_STATE_CANCELED" | "TASK_STATE_REJECTED"
+            ) {
+            "failed"
+        } else if matches!(
+            state_str,
+            "TASK_STATE_INPUT_REQUIRED" | "TASK_STATE_AUTH_REQUIRED"
+        ) {
+            "parked"
+        } else {
+            "delivered"
+        };
+
+        match mapped_status {
+            "delivered" => self.dispatches_delivered += 1,
+            "parked" => self.dispatches_parked += 1,
+            _ => self.dispatches_failed += 1,
+        }
+        self.sequence_counter += 1;
+        let s2 = self.sequence_counter;
+        let clock2 = json!({ "instance": self.instance_uuid, "lamport": s2, "step": s2 });
+        let rec2 = json!({
+            "hook": "steps/dispatchDelivery",
+            "disposition": if mapped_status == "failed" { "deny" } else { "allow" },
+            "reason": mapped_status,
+            "policyDigest": self.policy_digest.as_deref().unwrap_or(GENESIS_PREV_HASH),
+            "requestId": message_id,
+            "sessionId": session_id,
+            "clock": clock2,
+        });
+        let delivery_audit =
+            self.append_session_audit(&session_id, "steps/dispatchDelivery", &rpc, &rec2, &clock2);
+        (
+            json!({
+                "status": mapped_status,
+                "dispatchId": dispatch_id,
+                "messageId": message_id,
+                "targetUrl": target_url,
+                "response": resp_json,
+                "audit": delivery_audit,
+            }),
+            Some((dispatch_id, mapped_status.to_owned())),
+        )
+    }
+
+    #[allow(dead_code)]
+    pub fn dispatch_a2a_with_transport<F>(
+        &mut self,
+        request: &Value,
+        mut on_dispatch: Option<DispatchStatusCallback<'_>>,
+        transport: Option<F>,
+    ) -> Value
+    where
+        F: FnOnce(&str, &[(&str, &str)], &Value) -> Result<Value, String>,
+    {
+        let prep = match self.prepare_dispatch(request) {
+            Ok(p) => p,
+            Err(early) => {
+                if let (Some(cb), Some(d), Some(st)) = (
+                    on_dispatch.as_deref_mut(),
+                    early.get("dispatchId").and_then(Value::as_str),
+                    early.get("status").and_then(Value::as_str),
+                ) {
+                    cb(d, st);
+                }
+                return early;
+            }
+        };
+        let target_url = prep
+            .get("targetUrl")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let tls_required = prep
+            .get("tlsRequired")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let rpc = prep.get("rpc").cloned().unwrap_or(json!({}));
+        let headers = [("A2A-Version", "1.0"), ("A2A-Extensions", RE_EXTENSION_URI)];
+        let resp = match transport {
+            Some(tx) => tx(&target_url, &headers, &rpc),
+            None => {
+                if tls_required
+                    && std::env::var("RE_TLS")
+                        .map(|v| v.trim().eq_ignore_ascii_case("on"))
+                        .unwrap_or(false)
+                    && crate::tls::Settings::serving().is_err()
+                {
+                    Err(
+                        "tls_profile_violation: missing mTLS RE_TLS_* config under RE_TLS=on"
+                            .to_owned(),
+                    )
+                } else {
+                    Err("live HTTP transport requires async dispatch_a2a".to_owned())
+                }
+            }
+        };
+        let (out, upd) = self.finish_dispatch(&prep, resp);
+        if let (Some(cb), Some((d, st))) = (on_dispatch, upd) {
+            cb(&d, &st);
+        }
+        out
+    }
+
+    #[allow(dead_code)]
+    pub fn wrap_mcp_call(
+        &mut self,
+        session_id: &str,
+        mcp_method: &str,
+        params: Option<&Value>,
+        executor: Option<McpExecutor<'_>>,
+    ) -> Value {
+        let hook = if mcp_method.starts_with("protocols/MCP/") {
+            mcp_method.to_owned()
+        } else {
+            format!("protocols/MCP/{mcp_method}")
+        };
+        let eff_session = if session_id.is_empty() {
+            "default"
+        } else {
+            session_id
+        };
+        let eff_params = params.cloned().unwrap_or_else(|| json!({}));
+        self.mcp_calls_total += 1;
+        self.sequence_counter += 1;
+        let seq = self.sequence_counter;
+        let now = now_ms() as i64;
+        let clock = json!({ "instance": self.instance_uuid, "lamport": seq, "step": seq });
+        let eval_payload = json!({
+            "request": {
+                "requestId": format!("mcp-{seq}"),
+                "sessionId": eff_session,
+                "timestampMs": now,
+            },
+            "extension": { "mcp": { "method": mcp_method, "params": eff_params } },
+        });
+        let (decision, _) = evaluate_policy(
+            self.policy.as_ref(),
+            &hook,
+            &eval_payload,
+            Some(&clock),
+            None,
+            Some(now),
+            30_000,
+            86_400_000,
+            None,
+        );
+        let audit_entry =
+            self.append_session_audit(eff_session, &hook, &eval_payload, &decision, &clock);
+        let allowed = decision.get("disposition").and_then(Value::as_str) == Some("allow");
+        if !allowed {
+            return json!({
+                "allowed": false,
+                "hook": hook,
+                "decision": decision,
+                "audit": audit_entry,
+            });
+        }
+        let exec_res = match executor {
+            Some(fn_exec) => fn_exec(mcp_method, &eff_params),
+            None => json!({ "method": mcp_method, "ok": true }),
+        };
+        json!({
+            "allowed": true,
+            "hook": hook,
+            "decision": decision,
+            "audit": audit_entry,
+            "result": exec_res,
+        })
+    }
+
     pub fn handle_rpc(
         &mut self,
         headers: &HeaderMap,
         body: &Value,
+    ) -> (StatusCode, Value, Option<(String, String)>) {
+        self.handle_rpc_with_commit(headers, body, None)
+    }
+
+    pub fn handle_rpc_with_commit(
+        &mut self,
+        headers: &HeaderMap,
+        body: &Value,
+        on_commit_ingress: Option<CommitIngressCallback<'_>>,
     ) -> (StatusCode, Value, Option<(String, String)>) {
         if !body.is_object() {
             return (
@@ -1110,8 +1761,8 @@ impl A2AService {
             );
         }
         let rpc_id = body.get("id").cloned().unwrap_or(Value::Null);
-        let method = body.get("method").and_then(Value::as_str).unwrap_or("");
-        if body.get("jsonrpc").and_then(Value::as_str) != Some("2.0") || method.is_empty() {
+        let raw_method = body.get("method").and_then(Value::as_str).unwrap_or("");
+        if body.get("jsonrpc").and_then(Value::as_str) != Some("2.0") || raw_method.is_empty() {
             return (
                 StatusCode::BAD_REQUEST,
                 Self::jsonrpc_error(
@@ -1123,6 +1774,12 @@ impl A2AService {
                 None,
             );
         }
+        let method = match raw_method {
+            "SendMessage" => "message/send",
+            "GetTask" => "tasks/get",
+            "CancelTask" => "tasks/cancel",
+            other => other,
+        };
         if let Some(ver) = headers.get("a2a-version").and_then(|v| v.to_str().ok())
             && ver != "1.0"
             && ver != A2A_VERSION
@@ -1238,6 +1895,13 @@ impl A2AService {
                 None,
             );
         }
+        if let Some(frame_err) = Self::validate_frame_profile(ext) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Self::jsonrpc_error(rpc_id, -32602, frame_err, None),
+                None,
+            );
+        }
 
         let ext_ctx = ext.get("context").cloned().unwrap_or(json!({}));
         let ext_disp = ext.get("dispatch").cloned().unwrap_or(json!({}));
@@ -1278,6 +1942,7 @@ impl A2AService {
             .unwrap_or("steps/userMessage")
             .to_owned();
 
+        self.ingress_total += 1;
         self.sequence_counter += 1;
         let seq = self.sequence_counter;
         let eff_dispatch_id = if dispatch_id.is_empty() {
@@ -1322,6 +1987,60 @@ impl A2AService {
             .and_then(Value::as_str)
             .unwrap_or("deny")
             .to_owned();
+
+        if disposition != "deny"
+            && disposition != "ask"
+            && let Some(commit_vals) = Self::extract_commit_values(msg)
+        {
+            self.sequence_counter += 1;
+            let c_seq = self.sequence_counter;
+            let c_clock =
+                json!({ "instance": self.instance_uuid, "lamport": c_seq, "step": c_seq });
+            let c_payload = json!({
+                "request": {
+                    "requestId": format!("{req_id}-commit"),
+                    "sessionId": session_id,
+                    "timestampMs": now,
+                },
+                "extension": ext,
+                "values": commit_vals,
+            });
+            let (c_dec, _) = evaluate_policy(
+                self.policy.as_ref(),
+                "steps/memoryStore",
+                &c_payload,
+                Some(&c_clock),
+                None,
+                Some(now),
+                30_000,
+                86_400_000,
+                None,
+            );
+            let c_audit = self.append_session_audit(
+                &session_id,
+                "steps/memoryStore",
+                &c_payload,
+                &c_dec,
+                &c_clock,
+            );
+            if c_dec.get("disposition").and_then(Value::as_str) == Some("allow") {
+                self.ingress_committed += 1;
+                if let Some(cb) = on_commit_ingress {
+                    cb(&commit_vals, ext);
+                }
+            } else {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Self::jsonrpc_error(
+                        rpc_id,
+                        -32001,
+                        "Commit denied by steps/memoryStore",
+                        Some(json!({ "decision": c_dec, "audit": c_audit })),
+                    ),
+                    None,
+                );
+            }
+        }
 
         let mut ask_id = String::new();
         if disposition == "ask" {
@@ -1496,6 +2215,73 @@ pub(crate) async fn rpc(
         let _ = engine.update_dispatch_record(&dispatch_id, &json!({ "status": next_st }));
     }
     Ok((status_code, Json(resp_body)))
+}
+
+#[allow(dead_code)]
+pub(crate) async fn dispatch_a2a(pe: &SharedPe, request: &Value) -> Result<Value, String> {
+    let a2a = Arc::clone(&read(pe).map_err(|e| e.1.to_string())?.a2a);
+    let prep = {
+        let mut guard = a2a.lock().map_err(|_| "a2a lock poisoned".to_owned())?;
+        match guard.prepare_dispatch(request) {
+            Ok(p) => p,
+            Err(early) => {
+                drop(guard);
+                if let (Some(d), Some(st)) = (
+                    early.get("dispatchId").and_then(Value::as_str),
+                    early.get("status").and_then(Value::as_str),
+                ) && let Ok(mut engine) = write(pe)
+                {
+                    let _ = engine.update_dispatch_record(d, &json!({ "status": st }));
+                }
+                return Ok(early);
+            }
+        }
+    };
+    let target_url = prep
+        .get("targetUrl")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let tls_required = prep
+        .get("tlsRequired")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let rpc = prep.get("rpc").cloned().unwrap_or_else(|| json!({}));
+
+    let resp_res = if tls_required
+        && std::env::var("RE_TLS")
+            .map(|v| v.trim().eq_ignore_ascii_case("on"))
+            .unwrap_or(false)
+        && !crate::tls::lane_on()
+    {
+        Err("tls_profile_violation: missing RE_TLS_CA/RE_TLS_CERT under RE_TLS=on".to_owned())
+    } else {
+        let hdrs = [
+            ("A2A-Version", "1.0".to_owned()),
+            ("A2A-Extensions", RE_EXTENSION_URI.to_owned()),
+        ];
+        super::client::request(
+            axum::http::Method::POST,
+            &target_url,
+            &hdrs,
+            Some(rpc.to_string()),
+        )
+        .await
+        .and_then(|bytes| {
+            serde_json::from_slice::<Value>(&bytes).map_err(|e| format!("invalid JSON: {e}"))
+        })
+    };
+
+    let (out, upd) = {
+        let mut guard = a2a.lock().map_err(|_| "a2a lock poisoned".to_owned())?;
+        guard.finish_dispatch(&prep, resp_res)
+    };
+    if let Some((d, st)) = upd
+        && let Ok(mut engine) = write(pe)
+    {
+        let _ = engine.update_dispatch_record(&d, &json!({ "status": st }));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1808,5 +2594,117 @@ mod tests {
             .unwrap();
         let ok_resp = app.clone().oneshot(ok_req).await.unwrap();
         assert_eq!(ok_resp.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn k4_to_k11_remainder_and_telemetry() {
+        let dir_path = std::env::temp_dir().join("rust_a2a_k6_dir.json");
+        std::fs::write(
+            &dir_path,
+            r#"{"a2a":{"agents":{"localLangChainStack":{"url":"https://127.0.0.1:8090","mtls":true}}}}"#,
+        )
+        .unwrap();
+        let mut svc = A2AService::from_environment("inst-rust-k4-0001".to_owned(), 5500);
+        svc.load_directory(Some(dir_path.to_str().unwrap()));
+        let _ = std::fs::remove_file(&dir_path);
+
+        assert_eq!(
+            svc.resolve_agent("localLangChainStack")
+                .and_then(|v| v.get("url"))
+                .and_then(Value::as_str),
+            Some("https://127.0.0.1:8090")
+        );
+        assert!(svc.resolve_agent("missing-agent").is_none());
+
+        let mut events: Vec<(String, String)> = Vec::new();
+        let mut seen_url = String::new();
+        let mut seen_msg_id = String::new();
+        let mut cb = |d: &str, s: &str| events.push((d.to_owned(), s.to_owned()));
+        let d_ok = svc.dispatch_a2a_with_transport(
+            &json!({"dispatchId": "disp-k4-1", "agentId": "localLangChainStack", "skill": "ifrs-steward"}),
+            Some(&mut cb),
+            Some(|url: &str, _hdrs: &[(&str, &str)], rpc: &Value| {
+                seen_url = url.to_owned();
+                seen_msg_id = rpc["params"]["message"]["messageId"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_owned();
+                Ok(json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc["id"],
+                    "result": { "task": { "id": "remote-rust-1", "status": { "state": "TASK_STATE_COMPLETED" } } }
+                }))
+            }),
+        );
+        assert_eq!(d_ok["status"], "delivered");
+        assert_eq!(seen_url, "https://127.0.0.1:8090");
+        assert_eq!(seen_msg_id, "re:inst-rust-k4-0001:disp-k4-1:1");
+        assert_eq!(
+            events.last(),
+            Some(&("disp-k4-1".to_owned(), "delivered".to_owned()))
+        );
+
+        let d_ask = svc.dispatch_a2a_with_transport::<fn(&str, &[(&str, &str)], &Value) -> Result<Value, String>>(
+            &json!({"dispatchId": "disp-k4-ask", "agentId": "localLangChainStack", "requiresApproval": true}),
+            None,
+            None,
+        );
+        assert_eq!(d_ask["status"], "parked");
+
+        let tls_fail = svc.dispatch_a2a_with_transport::<fn(&str, &[(&str, &str)], &Value) -> Result<Value, String>>(
+            &json!({"dispatchId": "disp-tls-fail", "agentId": "localLangChainStack", "targetUrl": "http://127.0.0.1:8090"}),
+            None,
+            None,
+        );
+        assert_eq!(tls_fail["status"], "failed");
+        assert!(
+            tls_fail["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("tls_profile_violation")
+        );
+
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("a2a-version", "1.0".parse().unwrap());
+        hdrs.insert("a2a-extensions", RE_EXTENSION_URI.parse().unwrap());
+        let bad_frame = json!({
+            "jsonrpc": "2.0", "id": "k5-bad", "method": "SendMessage",
+            "params": {"message": {"messageId": "m-k5-bad",
+                "metadata": {RE_EXTENSION_URI: {"profile": ["frame"], "frame": {"assetId": "a1"}}}}}
+        });
+        assert_eq!(svc.handle_rpc(&hdrs, &bad_frame).0, StatusCode::BAD_REQUEST);
+
+        let mut commits = 0usize;
+        let good_commit = json!({
+            "jsonrpc": "2.0", "id": "k5-good", "method": "SendMessage",
+            "params": {"message": {
+                "messageId": "m-k5-good", "contextId": "sess-k5",
+                "parts": [{"data": {"values": {"risk": 0.25}}}],
+                "metadata": {RE_EXTENSION_URI: {
+                    "profile": ["dispatch", "frame"],
+                    "dispatch": {"dispatchId": "d-k5-good"},
+                    "frame": {"assetId": "asset-k5", "continuation": {"continuationId": "k1", "generation": 1}}
+                }}
+            }}
+        });
+        let mut commit_cb = |_v: &Value, _ext: &Value| commits += 1;
+        let good_res = svc.handle_rpc_with_commit(&hdrs, &good_commit, Some(&mut commit_cb));
+        assert_eq!(good_res.0, StatusCode::OK);
+        assert_eq!(commits, 1);
+
+        let exec = |m: &str, _p: &Value| json!({ "method": m, "ok": true });
+        let mcp_res = svc.wrap_mcp_call(
+            "sess-mcp",
+            "resources/read",
+            Some(&json!({ "uri": "https://pod.test/a.ttl" })),
+            Some(&exec),
+        );
+        assert_eq!(mcp_res["allowed"], true);
+        assert_eq!(mcp_res["hook"], "protocols/MCP/resources/read");
+
+        let st = svc.status_json();
+        assert!(st["telemetry"]["dispatchesTotal"].as_u64().unwrap_or(0) >= 2);
+        assert!(st["telemetry"]["mcpCallsTotal"].as_u64().unwrap_or(0) >= 1);
+        assert_eq!(st["agbom"]["mcpWrapped"], true);
     }
 }
