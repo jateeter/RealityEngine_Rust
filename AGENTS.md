@@ -13,7 +13,7 @@ Perception Engine yet (#20).
 
 - Run `scripts/validate.sh` (R0 + R1) before every PR; on a Mac use
   `/opt/homebrew/bin/bash`. Exit 3 means a tier was unavailable, never a pass.
-- Treat routes, response keys and machine loading as cross-engine contracts:
+- Treat routes, response keys, K2 A2A Framework routes (`docs/A2A_FRAMEWORK.md`), and machine loading as cross-engine contracts:
   `RealityEngine_CI/SURFACE_SPEC.md` governs, and the three engines' agreed
   behaviour is the reference.
 - Read and write only canonical Reality Event keys (`events`, `outputEvents`,

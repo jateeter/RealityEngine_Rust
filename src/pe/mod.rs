@@ -23,6 +23,7 @@ use super::*;
 use axum::routing::patch;
 use std::sync::atomic::AtomicU64;
 
+mod a2a;
 mod adapters;
 mod client;
 mod dispatch;
@@ -98,6 +99,8 @@ pub struct PerceptionEngine {
     /// The PE half of K-lines (RealityEngine_CI#603): one ISRE composition
     /// record per completed push, in this PE's store.
     isre: isre::Recorder,
+    /// K2 / K7 / K8 A2A Framework service (`re-a2a-v0.1`, #104, #94).
+    a2a: Arc<std::sync::Mutex<a2a::A2AService>>,
 }
 
 impl PerceptionEngine {
@@ -129,6 +132,10 @@ impl PerceptionEngine {
             mutations: BTreeMap::new(),
             mqtt: None,
             isre: isre::Recorder::default(),
+            a2a: Arc::new(std::sync::Mutex::new(a2a::A2AService::from_environment(
+                participant_clock().instance().to_owned(),
+                5800,
+            ))),
         }
     }
 
@@ -382,6 +389,11 @@ fn router(pe: SharedPe) -> Router {
         .route("/api/auto/start", post(push::auto_start))
         .route("/api/auto/stop", post(push::auto_stop))
         .route("/api/integrations/status", get(integrations::status))
+        .route("/.well-known/agent-card.json", get(a2a::agent_card))
+        .route("/a2a", post(a2a::rpc))
+        .route("/api/integrations/a2a/status", get(a2a::status))
+        .route("/api/integrations/a2a/asks", get(a2a::list_asks))
+        .route("/api/integrations/a2a/asks/{id}", post(a2a::resolve_ask))
         .route(
             "/api/integrations/ollama/status",
             get(integrations::ollama_status),
@@ -503,6 +515,10 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     engine.last_push_clock = booted;
     // The PE half of K-lines (#603): the store opens whatever capture says.
     engine.isre = isre::recorder_from_environment(participant_clock().instance())?;
+    engine.a2a = Arc::new(std::sync::Mutex::new(a2a::A2AService::from_environment(
+        participant_clock().instance().to_owned(),
+        port,
+    )));
     let machines_dir = std::env::var("MACHINES_DIR")
         .unwrap_or_else(|_| "../RealityEngine_Machines/machines".to_owned());
     engine.registry = step::ArbitrationRegistry::load(std::path::Path::new(&machines_dir));

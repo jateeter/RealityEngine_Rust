@@ -7,6 +7,9 @@
     "PE GET /": {
       "status": "implemented"
     },
+    "PE GET /.well-known/agent-card.json": {
+      "status": "implemented"
+    },
     "PE GET /api/clock": {
       "status": "implemented"
     },
@@ -20,6 +23,12 @@
       "status": "implemented"
     },
     "PE GET /api/health": {
+      "status": "implemented"
+    },
+    "PE GET /api/integrations/a2a/asks": {
+      "status": "implemented"
+    },
+    "PE GET /api/integrations/a2a/status": {
       "status": "implemented"
     },
     "PE GET /api/integrations/acp/status": {
@@ -90,6 +99,11 @@
     "PE PATCH /api/sources/:id": {
       "status": "implemented"
     },
+    "PE POST /a2a": {
+      "notes": "A2A v1.0.1 JSON-RPC 2.0 endpoint returns a JSON-RPC error object {jsonrpc, id, error: {code, message}} rather than the flat {error} string envelope expected by the generic probe, matching C++/LSP/Scala.",
+      "status": "implemented-bad-envelope",
+      "tracking": "jateeter/RealityEngine_Rust#104"
+    },
     "PE POST /api/auto/start": {
       "status": "implemented"
     },
@@ -100,6 +114,9 @@
       "status": "implemented"
     },
     "PE POST /api/frames/requests": {
+      "status": "implemented"
+    },
+    "PE POST /api/integrations/a2a/asks/:id": {
       "status": "implemented"
     },
     "PE POST /api/integrations/acp/dispatch": {
@@ -534,9 +551,9 @@
   },
   "schema": 1,
   "spec": {
-    "commit": "18af485a5fbb8c24767d1418ed901f68ca975311",
+    "commit": "516ce7531896458121209643815f9ecf3a91d72e",
     "path": "SURFACE_SPEC.md",
     "repository": "jateeter/RealityEngine_CI",
-    "sha256": "5ba204860f90edc26df8f90d1868c3b070da5e97e70240c533bd115d53ce3d2b"
+    "sha256": "7688f3d1afdeec7c8b9656e217168f4995122812be1efc657dea914210c813b4"
   }
 }
