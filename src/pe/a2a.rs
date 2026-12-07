@@ -1,0 +1,1812 @@
+//! RealityEngine A2A Framework v0.1 (`re-a2a-v0.1`, A2A `1.0.1`, OWASP ACS `0.1.5`).
+//!
+//! Aligned with the three voting PEs (`RealityEngine_CPP`, `RealityEngine_LSP`,
+//! `RealityEngine_Scala`) and `RealityEngine_CI/conformance/a2a/`.
+
+use super::*;
+use crate::kline::{jcs, sha256_hex};
+use axum::http::HeaderMap;
+use ring::digest;
+use ring::hmac;
+use ring::rand::{SecureRandom, SystemRandom};
+use std::collections::{HashMap, HashSet, VecDeque};
+
+pub const RE_A2A_VERSION: &str = "re-a2a-v0.1";
+pub const A2A_VERSION: &str = "1.0.1";
+pub const ACS_VERSION: &str = "0.1.5";
+pub const POLICY_VERSION: &str = "re-a2a-policy-v0.1";
+pub const RE_EXTENSION_URI: &str =
+    "https://github.com/jateeter/RealityEngine_CI/blob/re-a2a-v0.1/docs/A2A_FRAMEWORK_SPEC.md";
+pub const GENESIS_PREV_HASH: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
+const FORBIDDEN_POLICY_FIELDS: &[&str] = &[
+    "triggerConfig",
+    "severity",
+    "paging",
+    "runbook",
+    "sla",
+    "slaSeconds",
+];
+
+const VALID_OPS: &[&str] = &["eq", "ne", "in", "notIn", "prefix", "exists", "absent"];
+
+const IMMUTABLE_MODIFY_PREFIXES: &[&str] = &[
+    "values",
+    "sourceMappingId",
+    "region",
+    "ttl",
+    "ttlMs",
+    "target",
+    "extension",
+];
+
+const MUTABLE_MODIFY_PREFIXES: &[&str] = &["prompt", "metadata", "toolArgs"];
+
+fn hook_allowed_dispositions(hook: &str) -> Option<&'static [&'static str]> {
+    match hook {
+        "steps/sessionStart" => Some(&["allow", "deny"]),
+        "steps/agentTrigger" => Some(&["allow", "deny", "ask", "defer"]),
+        "steps/userMessage" => Some(&["allow", "deny", "modify", "ask"]),
+        "steps/turnStart" => Some(&["allow", "deny", "ask", "defer"]),
+        "steps/toolCallRequest" => Some(&["allow", "deny", "modify", "ask", "defer"]),
+        "steps/toolCallResult" => Some(&["allow", "deny"]),
+        "steps/agentResponse" => Some(&["allow", "deny"]),
+        "steps/memoryStore" => Some(&["allow", "deny"]),
+        "steps/turnEnd" | "steps/sessionEnd" => Some(&["allow"]),
+        _ => None,
+    }
+}
+
+// ── K8 Crypto & Audit Chain ─────────────────────────────────────────────────
+
+pub fn to_lower_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn from_hex(hex: &str) -> Result<Vec<u8>, String> {
+    let cleaned: String = hex.chars().filter(|c| !c.is_whitespace()).collect();
+    if !cleaned.len().is_multiple_of(2) {
+        return Err("Invalid hex string length".to_owned());
+    }
+    let mut out = Vec::with_capacity(cleaned.len() / 2);
+    for i in (0..cleaned.len()).step_by(2) {
+        let byte = u8::from_str_radix(&cleaned[i..i + 2], 16)
+            .map_err(|_| "Invalid hex digit".to_owned())?;
+        out.push(byte);
+    }
+    Ok(out)
+}
+
+pub fn sha256_raw(bytes: &[u8]) -> Vec<u8> {
+    digest::digest(&digest::SHA256, bytes).as_ref().to_vec()
+}
+
+pub fn sha256_jcs(value: &Value) -> String {
+    sha256_hex(jcs(value).as_bytes())
+}
+
+pub fn hmac_sha256_raw(key: &[u8], msg: &[u8]) -> Vec<u8> {
+    let k = hmac::Key::new(hmac::HMAC_SHA256, key);
+    hmac::sign(&k, msg).as_ref().to_vec()
+}
+
+pub fn hmac_sha256_jcs(key: &[u8], value: &Value) -> String {
+    to_lower_hex(&hmac_sha256_raw(key, jcs(value).as_bytes()))
+}
+
+#[allow(dead_code)]
+pub fn constant_time_hex_equal(a: &str, b: &str) -> bool {
+    let al = a.to_ascii_lowercase();
+    let bl = b.to_ascii_lowercase();
+    if al.len() != bl.len() {
+        return false;
+    }
+    al.bytes()
+        .zip(bl.bytes())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
+}
+
+pub fn hkdf_sha256(ikm: &[u8], info: &[u8], length: usize, salt: &[u8]) -> Vec<u8> {
+    let zeros = [0u8; 32];
+    let actual_salt = if salt.is_empty() { &zeros[..] } else { salt };
+    let prk = hmac_sha256_raw(actual_salt, ikm);
+    let mut okm = Vec::with_capacity(length + 32);
+    let mut prev: Vec<u8> = Vec::new();
+    let mut counter: u8 = 1;
+    while okm.len() < length {
+        let mut input = Vec::with_capacity(prev.len() + info.len() + 1);
+        input.extend_from_slice(&prev);
+        input.extend_from_slice(info);
+        input.push(counter);
+        prev = hmac_sha256_raw(&prk, &input);
+        okm.extend_from_slice(&prev);
+        counter = counter.saturating_add(1);
+    }
+    okm.truncate(length);
+    okm
+}
+
+pub fn derive_session_key(master_key: &[u8], session_id: &str) -> Vec<u8> {
+    let info = format!("{RE_A2A_VERSION}:session:{session_id}");
+    hkdf_sha256(master_key, info.as_bytes(), 32, &[])
+}
+
+#[allow(dead_code)]
+pub fn sign_instance_verdict(instance_key: &[u8], vote_payload: &Value) -> String {
+    let canonical = json!({
+        "voteId": vote_payload.get("voteId").cloned().unwrap_or(Value::Null),
+        "instanceUuid": vote_payload.get("instanceUuid").cloned().unwrap_or(Value::Null),
+        "corpusDigest": vote_payload.get("corpusDigest").cloned().unwrap_or(Value::Null),
+        "contextDigest": vote_payload.get("contextDigest").cloned().unwrap_or(Value::Null),
+        "verdict": vote_payload.get("verdict").cloned().unwrap_or(Value::Null),
+        "chainHash": vote_payload.get("chainHash").cloned().unwrap_or(Value::Null),
+    });
+    hmac_sha256_jcs(instance_key, &canonical)
+}
+
+#[allow(dead_code)]
+pub fn verify_instance_verdict(instance_key: &[u8], vote_payload: &Value, sig_hex: &str) -> bool {
+    let expected = sign_instance_verdict(instance_key, vote_payload);
+    constant_time_hex_equal(&expected, sig_hex)
+}
+
+#[allow(dead_code)]
+pub fn build_audit_chain(steps: &[Value], session_key: Option<&[u8]>) -> Vec<Value> {
+    let mut prev = GENESIS_PREV_HASH.to_owned();
+    let mut out = Vec::with_capacity(steps.len());
+    for (seq, step) in steps.iter().enumerate() {
+        let req_payload = step.get("requestPayload").cloned().unwrap_or(json!({}));
+        let req_hash = sha256_jcs(&req_payload);
+        let entry_val = step
+            .get("entry")
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let kline_ref = step.get("klineRef").cloned().unwrap_or(Value::Null);
+        let reason = step
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let record = json!({
+            "seq": seq,
+            "prevHash": prev,
+            "requestHash": req_hash,
+            "hook": step.get("hook").cloned().unwrap_or(json!("")),
+            "disposition": step.get("disposition").cloned().unwrap_or(json!("")),
+            "reason": reason,
+            "policyDigest": step.get("policyDigest").cloned().unwrap_or(json!("")),
+            "klineRef": kline_ref,
+            "clock": step.get("clock").cloned().unwrap_or(json!({})),
+            "entry": entry_val,
+        });
+        let chain_hash = sha256_jcs(&record);
+        let mut full = record.clone();
+        if let Some(obj) = full.as_object_mut() {
+            obj.insert("chainHash".to_owned(), Value::String(chain_hash.clone()));
+            if let Some(sk) = session_key {
+                obj.insert(
+                    "signature".to_owned(),
+                    Value::String(hmac_sha256_jcs(sk, &record)),
+                );
+            }
+        }
+        out.push(full);
+        prev = chain_hash;
+    }
+    out
+}
+
+#[allow(dead_code)]
+pub fn verify_audit_chain(entries: &[Value], session_key: Option<&[u8]>) -> Vec<String> {
+    let mut errors = Vec::new();
+    let mut expected_prev = GENESIS_PREV_HASH.to_owned();
+    let core_keys = [
+        "seq",
+        "prevHash",
+        "requestHash",
+        "hook",
+        "disposition",
+        "reason",
+        "policyDigest",
+        "klineRef",
+        "clock",
+        "entry",
+    ];
+    for (idx, item) in entries.iter().enumerate() {
+        if item.get("seq").and_then(Value::as_u64) != Some(idx as u64) {
+            errors.push(format!("entry[{idx}]: seq mismatch"));
+        }
+        if item.get("prevHash").and_then(Value::as_str) != Some(expected_prev.as_str()) {
+            errors.push(format!("entry[{idx}]: prevHash mismatch"));
+        }
+        let mut core_map = serde_json::Map::new();
+        if let Some(obj) = item.as_object() {
+            for k in core_keys {
+                if let Some(v) = obj.get(k) {
+                    core_map.insert(k.to_owned(), v.clone());
+                }
+            }
+        }
+        let core = Value::Object(core_map);
+        let computed = sha256_jcs(&core);
+        if item.get("chainHash").and_then(Value::as_str) != Some(computed.as_str()) {
+            errors.push(format!("entry[{idx}]: chainHash mismatch"));
+        }
+        if let Some(sk) = session_key {
+            let sig = item.get("signature").and_then(Value::as_str).unwrap_or("");
+            let expected_sig = hmac_sha256_jcs(sk, &core);
+            if !constant_time_hex_equal(sig, &expected_sig) {
+                errors.push(format!("entry[{idx}]: invalid HMAC signature"));
+            }
+        }
+        expected_prev = computed;
+    }
+    errors
+}
+
+// ── K7 Governance Policy Evaluator ──────────────────────────────────────────
+
+fn root_segment(dotted: &str) -> &str {
+    dotted.split('.').next().unwrap_or("")
+}
+
+fn validate_predicate(node: &Value, path: &str, errors: &mut Vec<String>) {
+    let Some(obj) = node.as_object().filter(|m| !m.is_empty()) else {
+        errors.push(format!("{path}: predicate must be a non-empty object"));
+        return;
+    };
+    if let Some(children) = obj.get("all") {
+        match children.as_array() {
+            Some(arr) => {
+                for (i, ch) in arr.iter().enumerate() {
+                    validate_predicate(ch, &format!("{path}.all[{i}]"), errors);
+                }
+            }
+            None => errors.push(format!("{path}.all: must be a list")),
+        }
+        return;
+    }
+    if let Some(children) = obj.get("any") {
+        match children.as_array() {
+            Some(arr) => {
+                for (i, ch) in arr.iter().enumerate() {
+                    validate_predicate(ch, &format!("{path}.any[{i}]"), errors);
+                }
+            }
+            None => errors.push(format!("{path}.any: must be a list")),
+        }
+        return;
+    }
+    if let Some(child) = obj.get("not") {
+        validate_predicate(child, &format!("{path}.not"), errors);
+        return;
+    }
+    let field = obj.get("field").and_then(Value::as_str).unwrap_or("");
+    let op = obj.get("op").and_then(Value::as_str).unwrap_or("");
+    if field.is_empty() {
+        errors.push(format!("{path}.field: missing string field"));
+        return;
+    }
+    if FORBIDDEN_POLICY_FIELDS.contains(&root_segment(field)) {
+        errors.push(format!("{path}: forbidden policy field '{field}'"));
+    }
+    if !VALID_OPS.contains(&op) {
+        errors.push(format!("{path}.op: invalid operator '{op}'"));
+    }
+}
+
+pub fn validate_policy(policy: &Value, allow_runtime_modify_check: bool) -> Vec<String> {
+    let mut errors = Vec::new();
+    let Some(obj) = policy.as_object() else {
+        return vec!["policy document must be a JSON object".to_owned()];
+    };
+    if obj.get("policyVersion").and_then(Value::as_str) != Some(POLICY_VERSION) {
+        errors.push(format!("policyVersion must equal '{POLICY_VERSION}'"));
+    }
+    match obj.get("default").and_then(Value::as_object) {
+        None => errors.push("missing mandatory 'default' block".to_owned()),
+        Some(def) => {
+            let d = def.get("disposition").and_then(Value::as_str).unwrap_or("");
+            if d != "allow" && d != "deny" {
+                errors.push("default.disposition must be 'allow' or 'deny'".to_owned());
+            }
+        }
+    }
+    let Some(rules) = obj.get("rules").and_then(Value::as_array) else {
+        errors.push("'rules' must be a list".to_owned());
+        return errors;
+    };
+    for (idx, rule) in rules.iter().enumerate() {
+        let prefix = format!("rules[{idx}]");
+        let Some(r_obj) = rule.as_object() else {
+            errors.push(format!("{prefix}: rule must be an object"));
+            continue;
+        };
+        let hook = r_obj.get("hook").and_then(Value::as_str).unwrap_or("");
+        let allowed = hook_allowed_dispositions(hook);
+        if allowed.is_none() {
+            errors.push(format!("{prefix}.hook: unknown hook '{hook}'"));
+        }
+        validate_predicate(
+            r_obj.get("when").unwrap_or(&Value::Null),
+            &format!("{prefix}.when"),
+            &mut errors,
+        );
+        let Some(then_obj) = r_obj.get("then").and_then(Value::as_object) else {
+            errors.push(format!("{prefix}.then: must be an object"));
+            continue;
+        };
+        let disp = then_obj
+            .get("disposition")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if let Some(allowed_set) = allowed
+            && !allowed_set.contains(&disp)
+            && !(allow_runtime_modify_check && disp == "modify")
+        {
+            errors.push(format!(
+                "{prefix}.then.disposition: '{disp}' not allowed on '{hook}'"
+            ));
+        }
+        if disp == "modify"
+            && !allow_runtime_modify_check
+            && let Some(redacts) = then_obj.get("redact").and_then(Value::as_array)
+        {
+            for rp_val in redacts {
+                let rp = rp_val.as_str().unwrap_or("");
+                let root = root_segment(rp);
+                if IMMUTABLE_MODIFY_PREFIXES.contains(&root)
+                    || !MUTABLE_MODIFY_PREFIXES.contains(&root)
+                {
+                    errors.push(format!(
+                        "{prefix}.then.redact: path '{rp}' violates modify invariance"
+                    ));
+                }
+            }
+        }
+    }
+    errors
+}
+
+pub fn policy_digest(policy: &Value) -> String {
+    sha256_jcs(policy)
+}
+
+fn lookup_path<'a>(payload: &'a Value, dotted: &str) -> Option<&'a Value> {
+    let mut cur = payload;
+    for part in dotted.split('.') {
+        cur = cur.as_object()?.get(part)?;
+    }
+    Some(cur)
+}
+
+fn eval_predicate(pred: &Value, payload: &Value) -> Result<bool, String> {
+    let obj = pred.as_object().ok_or("predicate must be object")?;
+    if let Some(all_val) = obj.get("all") {
+        let arr = all_val.as_array().ok_or("all must be list")?;
+        for ch in arr {
+            if !eval_predicate(ch, payload)? {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+    if let Some(any_val) = obj.get("any") {
+        let arr = any_val.as_array().ok_or("any must be list")?;
+        for ch in arr {
+            if eval_predicate(ch, payload)? {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+    if let Some(not_val) = obj.get("not") {
+        return Ok(!eval_predicate(not_val, payload)?);
+    }
+    let field = obj.get("field").and_then(Value::as_str).unwrap_or("");
+    if FORBIDDEN_POLICY_FIELDS.contains(&root_segment(field)) {
+        return Err(format!("forbidden field '{field}'"));
+    }
+    let op = obj.get("op").and_then(Value::as_str).unwrap_or("");
+    let found = lookup_path(payload, field);
+    if op == "exists" {
+        return Ok(found.is_some());
+    }
+    if op == "absent" {
+        return Ok(found.is_none());
+    }
+    let Some(val) = found else {
+        return Ok(false);
+    };
+    let target = obj.get("value").unwrap_or(&Value::Null);
+    match op {
+        "eq" => Ok(jcs(val) == jcs(target)),
+        "ne" => Ok(jcs(val) != jcs(target)),
+        "in" => Ok(target
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|it| jcs(it) == jcs(val)))),
+        "notIn" => Ok(target
+            .as_array()
+            .is_some_and(|arr| arr.iter().all(|it| jcs(it) != jcs(val)))),
+        "prefix" => Ok(match (val.as_str(), target.as_str()) {
+            (Some(v), Some(t)) => v.starts_with(t),
+            _ => false,
+        }),
+        _ => Err(format!("unsupported op '{op}'")),
+    }
+}
+
+fn redact_path(payload: &mut Value, dotted: &str) {
+    let parts: Vec<&str> = dotted.split('.').collect();
+    let mut cur = payload;
+    for part in &parts[..parts.len().saturating_sub(1)] {
+        let Some(next) = cur.as_object_mut().and_then(|m| m.get_mut(*part)) else {
+            return;
+        };
+        cur = next;
+    }
+    if let (Some(last), Some(map)) = (parts.last(), cur.as_object_mut())
+        && map.contains_key(*last)
+    {
+        map.insert((*last).to_owned(), json!("[REDACTED]"));
+    }
+}
+
+#[derive(Default)]
+pub struct ReplayCache {
+    pub request_ids: HashSet<String>,
+    pub nonces: HashSet<String>,
+}
+
+fn make_deny_record(
+    hook: &str,
+    reason: &str,
+    digest: &str,
+    request_id: &str,
+    session_id: &str,
+    clock: &Value,
+) -> Value {
+    json!({
+        "hook": hook,
+        "disposition": "deny",
+        "reason": reason,
+        "policyDigest": digest,
+        "requestId": request_id,
+        "sessionId": session_id,
+        "clock": clock,
+    })
+}
+
+fn str_or_fallback(obj: &Value, key: &str, fallback: &str) -> String {
+    obj.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback)
+        .to_owned()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_policy(
+    policy: Option<&Value>,
+    hook: &str,
+    payload: &Value,
+    clock: Option<&Value>,
+    replay_cache: Option<&mut ReplayCache>,
+    now_ms_val: Option<i64>,
+    skew_ms: i64,
+    defer_max_ms: i64,
+    simulate_error: Option<&str>,
+) -> (Value, Value) {
+    let default_clock = json!({ "instance": "test-instance", "lamport": 1, "step": 0 });
+    let eff_clock = clock.unwrap_or(&default_clock);
+    let req_obj = payload
+        .get("request")
+        .filter(|v| v.is_object())
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let req_src = if req_obj.as_object().is_some_and(|m| !m.is_empty()) {
+        &req_obj
+    } else {
+        payload
+    };
+    let request_id = str_or_fallback(
+        req_src,
+        "requestId",
+        &str_or_fallback(payload, "requestId", "missing-request-id"),
+    );
+    let session_id = str_or_fallback(
+        req_src,
+        "sessionId",
+        &str_or_fallback(payload, "sessionId", "missing-session-id"),
+    );
+    let mut eff_payload = payload.clone();
+
+    let Some(pol) = policy else {
+        return (
+            make_deny_record(
+                hook,
+                "missing_policy_fail_closed",
+                GENESIS_PREV_HASH,
+                &request_id,
+                &session_id,
+                eff_clock,
+            ),
+            eff_payload,
+        );
+    };
+    let digest = policy_digest(pol);
+    if let Some(sim) = simulate_error.filter(|s| !s.is_empty()) {
+        return (
+            make_deny_record(hook, sim, &digest, &request_id, &session_id, eff_clock),
+            eff_payload,
+        );
+    }
+    if !validate_policy(pol, true).is_empty() {
+        return (
+            make_deny_record(
+                hook,
+                "invalid_policy_fail_closed",
+                &digest,
+                &request_id,
+                &session_id,
+                eff_clock,
+            ),
+            eff_payload,
+        );
+    }
+
+    if let Some(rc) = replay_cache {
+        let nonce = req_src.get("nonce").and_then(Value::as_str).unwrap_or("");
+        if let (Some(now), Some(ts)) = (
+            now_ms_val,
+            req_src.get("timestampMs").and_then(Value::as_i64),
+        ) && (now - ts).abs() > skew_ms
+        {
+            return (
+                make_deny_record(
+                    hook,
+                    "clock_skew",
+                    &digest,
+                    &request_id,
+                    &session_id,
+                    eff_clock,
+                ),
+                eff_payload,
+            );
+        }
+        let req_key = format!("{session_id}:{request_id}");
+        let nonce_key = format!("{session_id}:{nonce}");
+        if rc.request_ids.contains(&req_key)
+            || (!nonce.is_empty() && rc.nonces.contains(&nonce_key))
+        {
+            return (
+                make_deny_record(
+                    hook,
+                    "replay_detected",
+                    &digest,
+                    &request_id,
+                    &session_id,
+                    eff_clock,
+                ),
+                eff_payload,
+            );
+        }
+        rc.request_ids.insert(req_key);
+        if !nonce.is_empty() {
+            rc.nonces.insert(nonce_key);
+        }
+    }
+
+    let mut matched_then: Option<&Value> = None;
+    if let Some(rules) = pol.get("rules").and_then(Value::as_array) {
+        for rule in rules {
+            if rule.get("hook").and_then(Value::as_str) != Some(hook) {
+                continue;
+            }
+            match eval_predicate(rule.get("when").unwrap_or(&Value::Null), &eff_payload) {
+                Ok(true) => {
+                    matched_then = rule.get("then");
+                    break;
+                }
+                Ok(false) => {}
+                Err(_) => {
+                    return (
+                        make_deny_record(
+                            hook,
+                            "evaluation_error_fail_closed",
+                            &digest,
+                            &request_id,
+                            &session_id,
+                            eff_clock,
+                        ),
+                        eff_payload,
+                    );
+                }
+            }
+        }
+    }
+
+    let def_block = pol.get("default").cloned().unwrap_or(json!({}));
+    let decision_src = matched_then.unwrap_or(&def_block);
+    let disp = decision_src
+        .get("disposition")
+        .and_then(Value::as_str)
+        .unwrap_or("deny");
+    let reason = decision_src
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    let modify_allowed = hook_allowed_dispositions(hook).is_some_and(|s| s.contains(&"modify"));
+    if disp == "modify" {
+        if !modify_allowed {
+            return (
+                make_deny_record(
+                    hook,
+                    "modify_unsupported",
+                    &digest,
+                    &request_id,
+                    &session_id,
+                    eff_clock,
+                ),
+                eff_payload,
+            );
+        }
+        if let Some(redacts) = decision_src.get("redact").and_then(Value::as_array) {
+            for rp_val in redacts {
+                let rp = rp_val.as_str().unwrap_or("");
+                let root = root_segment(rp);
+                if IMMUTABLE_MODIFY_PREFIXES.contains(&root)
+                    || !MUTABLE_MODIFY_PREFIXES.contains(&root)
+                {
+                    return (
+                        make_deny_record(
+                            hook,
+                            "modify_immutable_field_refused",
+                            &digest,
+                            &request_id,
+                            &session_id,
+                            eff_clock,
+                        ),
+                        eff_payload,
+                    );
+                }
+                redact_path(&mut eff_payload, rp);
+            }
+        }
+    }
+
+    let mut rec = json!({
+        "hook": hook,
+        "disposition": disp,
+        "reason": reason,
+        "policyDigest": digest,
+        "requestId": request_id,
+        "sessionId": session_id,
+        "clock": eff_clock,
+    });
+    if disp == "defer" {
+        let raw_defer = decision_src
+            .get("deferMs")
+            .and_then(Value::as_i64)
+            .unwrap_or(defer_max_ms);
+        rec["deferMs"] = json!(raw_defer.min(defer_max_ms));
+    }
+    (rec, eff_payload)
+}
+
+pub fn default_policy() -> Value {
+    json!({
+        "policyVersion": POLICY_VERSION,
+        "default": { "disposition": "allow", "reason": "default-allow" },
+        "rules": [
+            {
+                "id": "ask-explicit-approval",
+                "hook": "steps/userMessage",
+                "when": {
+                    "field": "extension.dispatch.requiresApproval",
+                    "op": "eq",
+                    "value": true,
+                },
+                "then": {
+                    "disposition": "ask",
+                    "reason": "requires-distinct-approver",
+                },
+            }
+        ],
+    })
+}
+
+// ── In-Process K2 A2A Service ───────────────────────────────────────────────
+
+pub struct A2AService {
+    instance_uuid: String,
+    listen_port: u16,
+    enabled: bool,
+    directory_path: String,
+    directory_agent_count: usize,
+    policy: Option<Value>,
+    policy_error: Option<String>,
+    policy_digest: Option<String>,
+    master_key: Vec<u8>,
+    replay_cache: ReplayCache,
+    session_chains: HashMap<String, Vec<Value>>,
+    asks: HashMap<String, Value>,
+    ask_order: VecDeque<String>,
+    tasks: HashMap<String, Value>,
+    task_order: VecDeque<String>,
+    sequence_counter: u64,
+}
+
+impl A2AService {
+    pub fn from_environment(instance_uuid: String, listen_port: u16) -> Self {
+        let enabled = !matches!(
+            std::env::var("RE_A2A_ENABLED")
+                .ok()
+                .map(|s| s.to_ascii_lowercase())
+                .as_deref(),
+            Some("false" | "0" | "off" | "no")
+        );
+
+        let mut master_key: Option<Vec<u8>> = None;
+        if let Ok(key_file) = std::env::var("RE_A2A_SIGNING_KEY_FILE")
+            && !key_file.is_empty()
+            && let Ok(raw) = std::fs::read(&key_file)
+        {
+            if let Ok(text) = std::str::from_utf8(&raw) {
+                let trimmed = text.trim();
+                if trimmed.len() == 64
+                    && trimmed.chars().all(|c| c.is_ascii_hexdigit())
+                    && let Ok(bytes) = from_hex(trimmed)
+                {
+                    master_key = Some(bytes);
+                }
+            }
+            if master_key.is_none() && !raw.is_empty() {
+                master_key = Some(sha256_raw(&raw));
+            }
+        }
+        let master_key = master_key.unwrap_or_else(|| {
+            let mut buf = vec![0u8; 32];
+            let _ = SystemRandom::new().fill(&mut buf);
+            buf
+        });
+
+        let (policy, policy_error, policy_digest_val) = match std::env::var("RE_A2A_POLICY_PATH") {
+            Ok(p) if !p.is_empty() => match std::fs::read_to_string(&p) {
+                Err(e) => (None, Some(e.to_string()), None),
+                Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+                    Err(e) => (None, Some(e.to_string()), None),
+                    Ok(doc) => {
+                        let errs = validate_policy(&doc, false);
+                        if !errs.is_empty() {
+                            (None, errs.into_iter().next(), None)
+                        } else {
+                            let dg = policy_digest(&doc);
+                            (Some(doc), None, Some(dg))
+                        }
+                    }
+                },
+            },
+            _ => {
+                let def = default_policy();
+                let dg = policy_digest(&def);
+                (Some(def), None, Some(dg))
+            }
+        };
+
+        let dir_path = std::env::var("RE_A2A_DIRECTORY_PATH")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                std::env::var("INTEGRATIONS_CONFIG")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| "config/integrations.json".to_owned());
+        let directory_agent_count = Self::count_directory(&dir_path);
+
+        Self {
+            instance_uuid,
+            listen_port,
+            enabled,
+            directory_path: dir_path,
+            directory_agent_count,
+            policy,
+            policy_error,
+            policy_digest: policy_digest_val,
+            master_key,
+            replay_cache: ReplayCache::default(),
+            session_chains: HashMap::new(),
+            asks: HashMap::new(),
+            ask_order: VecDeque::new(),
+            tasks: HashMap::new(),
+            task_order: VecDeque::new(),
+            sequence_counter: 0,
+        }
+    }
+
+    fn count_directory(path: &str) -> usize {
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return 0;
+        };
+        let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
+            return 0;
+        };
+        if let Some(obj) = doc.get("a2aAgents").and_then(Value::as_object) {
+            obj.len()
+        } else if let Some(arr) = doc.get("a2aAgents").and_then(Value::as_array) {
+            arr.len()
+        } else if let Some(arr) = doc.get("integrations").and_then(Value::as_array) {
+            arr.len()
+        } else {
+            0
+        }
+    }
+
+    pub fn agent_card(&self, base_url: Option<&str>) -> Value {
+        let url = base_url
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("https://127.0.0.1:{}", self.listen_port));
+        json!({
+            "name": "RealityEngine Perception Engine (Rust)",
+            "description": "Governed RealityEngine A2A v1.0.1 / OWASP ACS 0.1.5 perception endpoint",
+            "url": url,
+            "version": A2A_VERSION,
+            "protocolVersion": "1.0",
+            "instanceUuid": self.instance_uuid,
+            "capabilities": {
+                "streaming": false,
+                "pushNotifications": false,
+                "extensions": [
+                    {
+                        "uri": RE_EXTENSION_URI,
+                        "description": "RealityEngine re-a2a-v0.1 frame, governance, and audit extension",
+                        "required": true,
+                    }
+                ],
+            },
+            "defaultInputModes": ["application/json"],
+            "defaultOutputModes": ["application/json"],
+            "skills": [
+                {
+                    "id": "perception-dispatch",
+                    "name": "Perception Dispatch & Ingress",
+                    "description": "Governed A2A dispatch and completion ingress",
+                }
+            ],
+        })
+    }
+
+    pub fn status_json(&self) -> Value {
+        json!({
+            "participation": if self.enabled { "active" } else { "not-active" },
+            "enabled": self.enabled,
+            "reA2aVersion": RE_A2A_VERSION,
+            "a2aVersion": A2A_VERSION,
+            "acsVersion": ACS_VERSION,
+            "policyDigest": self.policy_digest,
+            "policyError": self.policy_error,
+            "directory": {
+                "path": self.directory_path,
+                "agentCount": self.directory_agent_count,
+            },
+            "openSessions": self.session_chains.len(),
+            "instanceUuid": self.instance_uuid,
+        })
+    }
+
+    pub fn list_asks(&self, status_filter: Option<&str>) -> Value {
+        let mut items = Vec::new();
+        for id in &self.ask_order {
+            if let Some(ask) = self.asks.get(id) {
+                if let Some(sf) = status_filter.filter(|s| !s.is_empty())
+                    && ask.get("status").and_then(Value::as_str) != Some(sf)
+                {
+                    continue;
+                }
+                items.push(ask.clone());
+            }
+        }
+        json!({ "asks": items })
+    }
+
+    fn append_session_audit(
+        &mut self,
+        session_id: &str,
+        hook: &str,
+        req_payload: &Value,
+        decision: &Value,
+        clock: &Value,
+    ) -> Value {
+        let chain = self
+            .session_chains
+            .entry(session_id.to_owned())
+            .or_default();
+        let seq = chain.len();
+        let prev_hash = chain
+            .last()
+            .and_then(|e| e.get("chainHash"))
+            .and_then(Value::as_str)
+            .unwrap_or(GENESIS_PREV_HASH)
+            .to_owned();
+        let req_hash = sha256_jcs(req_payload);
+        let record = json!({
+            "seq": seq,
+            "prevHash": prev_hash,
+            "requestHash": req_hash,
+            "hook": hook,
+            "disposition": decision.get("disposition").cloned().unwrap_or(json!("deny")),
+            "reason": decision.get("reason").and_then(Value::as_str).unwrap_or(""),
+            "policyDigest": decision.get("policyDigest").cloned().unwrap_or(json!(GENESIS_PREV_HASH)),
+            "klineRef": Value::Null,
+            "clock": clock,
+            "entry": { "requestId": decision.get("requestId").cloned().unwrap_or(Value::Null) },
+        });
+        let chain_hash = sha256_jcs(&record);
+        let session_key = derive_session_key(&self.master_key, session_id);
+        let mut full = record.clone();
+        if let Some(obj) = full.as_object_mut() {
+            obj.insert("chainHash".to_owned(), json!(chain_hash));
+            obj.insert(
+                "signature".to_owned(),
+                json!(hmac_sha256_jcs(&session_key, &record)),
+            );
+        }
+        chain.push(full.clone());
+        full
+    }
+
+    fn contains_forbidden_token_key(node: &Value) -> bool {
+        match node {
+            Value::Array(arr) => arr.iter().any(Self::contains_forbidden_token_key),
+            Value::Object(map) => map.iter().any(|(k, v)| {
+                let kl = k.to_ascii_lowercase();
+                kl == "token"
+                    || kl == "bearertoken"
+                    || kl == "accesstoken"
+                    || kl == "authorization"
+                    || Self::contains_forbidden_token_key(v)
+            }),
+            _ => false,
+        }
+    }
+
+    fn jsonrpc_error(id: Value, code: i32, msg: &str, data: Option<Value>) -> Value {
+        let mut err = json!({ "code": code, "message": msg });
+        if let (Some(d), Some(map)) = (data, err.as_object_mut()) {
+            map.insert("data".to_owned(), d);
+        }
+        json!({ "jsonrpc": "2.0", "id": id, "error": err })
+    }
+
+    fn jsonrpc_ok(id: Value, result: Value) -> Value {
+        json!({ "jsonrpc": "2.0", "id": id, "result": result })
+    }
+
+    pub fn resolve_ask(
+        &mut self,
+        ask_id: &str,
+        body: &Value,
+    ) -> (StatusCode, Value, Option<(String, String)>) {
+        if !body.is_object() {
+            return (
+                StatusCode::BAD_REQUEST,
+                json!({ "error": "ask resolution body must be a JSON object" }),
+                None,
+            );
+        }
+        let decision = body.get("decision").and_then(Value::as_str).unwrap_or("");
+        let approver = body.get("approver").and_then(Value::as_str).unwrap_or("");
+        let res_reason = body.get("reason").and_then(Value::as_str).unwrap_or("");
+        if (decision != "approve" && decision != "deny") || approver.is_empty() {
+            return (
+                StatusCode::BAD_REQUEST,
+                json!({ "error": "decision ('approve'|'deny') and non-empty approver are required" }),
+                None,
+            );
+        }
+
+        let Some(existing) = self.asks.get(ask_id).cloned() else {
+            return (
+                StatusCode::NOT_FOUND,
+                json!({ "error": "Ask not found" }),
+                None,
+            );
+        };
+        if existing.get("status").and_then(Value::as_str) != Some("pending") {
+            return (
+                StatusCode::CONFLICT,
+                json!({ "error": "Ask already resolved" }),
+                None,
+            );
+        }
+        let preparer = existing
+            .get("preparer")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if approver == preparer {
+            return (
+                StatusCode::FORBIDDEN,
+                json!({ "error": "approver must differ from preparer" }),
+                None,
+            );
+        }
+
+        let mut updated = existing.clone();
+        if let Some(obj) = updated.as_object_mut() {
+            obj.insert(
+                "status".to_owned(),
+                json!(if decision == "approve" {
+                    "approved"
+                } else {
+                    "denied"
+                }),
+            );
+            obj.insert("approver".to_owned(), json!(approver));
+            obj.insert("resolvedAt".to_owned(), json!(now_ms()));
+            if !res_reason.is_empty() {
+                obj.insert("resolutionReason".to_owned(), json!(res_reason));
+            }
+        }
+        self.asks.insert(ask_id.to_owned(), updated.clone());
+
+        let session_id = existing
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let dispatch_id = existing
+            .get("dispatchId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        self.sequence_counter += 1;
+        let seq = self.sequence_counter;
+        let clock = json!({ "instance": self.instance_uuid, "lamport": seq, "step": seq });
+        let gov_rec = json!({
+            "hook": "steps/askResolution",
+            "disposition": if decision == "approve" { "allow" } else { "deny" },
+            "reason": if res_reason.is_empty() { decision } else { res_reason },
+            "policyDigest": self.policy_digest.as_deref().unwrap_or(GENESIS_PREV_HASH),
+            "requestId": ask_id,
+            "sessionId": session_id,
+            "clock": clock,
+        });
+        self.append_session_audit(&session_id, "steps/askResolution", body, &gov_rec, &clock);
+        let dispatch_update = if dispatch_id.is_empty() {
+            None
+        } else {
+            Some((
+                dispatch_id,
+                if decision == "approve" {
+                    "unparked".to_owned()
+                } else {
+                    "failed".to_owned()
+                },
+            ))
+        };
+        (
+            StatusCode::OK,
+            json!({ "success": true, "ask": updated }),
+            dispatch_update,
+        )
+    }
+
+    pub fn handle_rpc(
+        &mut self,
+        headers: &HeaderMap,
+        body: &Value,
+    ) -> (StatusCode, Value, Option<(String, String)>) {
+        if !body.is_object() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Self::jsonrpc_error(Value::Null, -32600, "Invalid JSON-RPC request object", None),
+                None,
+            );
+        }
+        let rpc_id = body.get("id").cloned().unwrap_or(Value::Null);
+        let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+        if body.get("jsonrpc").and_then(Value::as_str) != Some("2.0") || method.is_empty() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Self::jsonrpc_error(
+                    rpc_id,
+                    -32600,
+                    "Invalid Request: expected jsonrpc '2.0' and method",
+                    None,
+                ),
+                None,
+            );
+        }
+        if let Some(ver) = headers.get("a2a-version").and_then(|v| v.to_str().ok())
+            && ver != "1.0"
+            && ver != A2A_VERSION
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                Self::jsonrpc_error(rpc_id, -32602, "Unsupported A2A-Version header", None),
+                None,
+            );
+        }
+        match headers.get("a2a-extensions").and_then(|v| v.to_str().ok()) {
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Self::jsonrpc_error(rpc_id, -32602, "Missing A2A-Extensions header", None),
+                    None,
+                );
+            }
+            Some(exts) if !exts.contains(RE_EXTENSION_URI) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Self::jsonrpc_error(
+                        rpc_id,
+                        -32602,
+                        "Missing required re-a2a-v0.1 URI in A2A-Extensions",
+                        None,
+                    ),
+                    None,
+                );
+            }
+            _ => {}
+        }
+
+        let params = body
+            .get("params")
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or(json!({}));
+        if method == "tasks/get" {
+            let tid = params.get("id").and_then(Value::as_str).unwrap_or("");
+            return match self.tasks.get(tid) {
+                Some(t) => (
+                    StatusCode::OK,
+                    Self::jsonrpc_ok(rpc_id, json!({ "task": t })),
+                    None,
+                ),
+                None => (
+                    StatusCode::NOT_FOUND,
+                    Self::jsonrpc_error(rpc_id, -32004, "Task not found", None),
+                    None,
+                ),
+            };
+        }
+        if method == "tasks/cancel" {
+            let tid = params.get("id").and_then(Value::as_str).unwrap_or("");
+            return match self.tasks.get_mut(tid) {
+                Some(t) => {
+                    t["status"] = json!({ "state": "TASK_STATE_CANCELED" });
+                    (
+                        StatusCode::OK,
+                        Self::jsonrpc_ok(rpc_id, json!({ "task": t.clone() })),
+                        None,
+                    )
+                }
+                None => (
+                    StatusCode::NOT_FOUND,
+                    Self::jsonrpc_error(rpc_id, -32004, "Task not found", None),
+                    None,
+                ),
+            };
+        }
+        if method != "message/send" {
+            return (
+                StatusCode::NOT_FOUND,
+                Self::jsonrpc_error(rpc_id, -32601, &format!("Method not found: {method}"), None),
+                None,
+            );
+        }
+        if !self.enabled {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Self::jsonrpc_error(rpc_id, -32002, "A2A participation is not-active", None),
+                None,
+            );
+        }
+        let Some(msg) = params.get("message").filter(|v| v.is_object()) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Self::jsonrpc_error(rpc_id, -32602, "params.message object is required", None),
+                None,
+            );
+        };
+        let Some(ext) = msg
+            .get("metadata")
+            .and_then(|m| m.get(RE_EXTENSION_URI))
+            .filter(|v| v.is_object())
+        else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Self::jsonrpc_error(
+                    rpc_id,
+                    -32602,
+                    "message.metadata must include re-a2a-v0.1 extension object",
+                    None,
+                ),
+                None,
+            );
+        };
+        if Self::contains_forbidden_token_key(ext) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Self::jsonrpc_error(rpc_id, -32602, "token_in_extension_forbidden", None),
+                None,
+            );
+        }
+
+        let ext_ctx = ext.get("context").cloned().unwrap_or(json!({}));
+        let ext_disp = ext.get("dispatch").cloned().unwrap_or(json!({}));
+        let session_id = msg
+            .get("contextId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                ext_ctx
+                    .get("contextId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("default")
+            .to_owned();
+        let dispatch_id = ext_disp
+            .get("dispatchId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let msg_id = msg.get("messageId").and_then(Value::as_str).unwrap_or("");
+        let preparer = ext_disp
+            .get("preparer")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                ext_disp
+                    .get("instanceUuid")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or(&self.instance_uuid)
+            .to_owned();
+        let hook = ext
+            .get("hook")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("steps/userMessage")
+            .to_owned();
+
+        self.sequence_counter += 1;
+        let seq = self.sequence_counter;
+        let eff_dispatch_id = if dispatch_id.is_empty() {
+            format!("dispatch-{seq}")
+        } else {
+            dispatch_id.clone()
+        };
+        let req_id = if msg_id.is_empty() {
+            format!("req-{seq}")
+        } else {
+            msg_id.to_owned()
+        };
+        let now = now_ms() as i64;
+        let clock = json!({ "instance": self.instance_uuid, "lamport": seq, "step": seq });
+        let eval_payload = json!({
+            "request": {
+                "requestId": req_id,
+                "sessionId": session_id,
+                "nonce": msg.get("nonce").and_then(Value::as_str).unwrap_or(""),
+                "timestampMs": msg.get("timestampMs").and_then(Value::as_i64).unwrap_or(now),
+            },
+            "caller": params.get("caller").filter(|v| v.is_object()).cloned().unwrap_or(json!({ "service": "a2a-caller" })),
+            "extension": ext,
+            "message": msg,
+        });
+
+        let (decision, _) = evaluate_policy(
+            self.policy.as_ref(),
+            &hook,
+            &eval_payload,
+            Some(&clock),
+            Some(&mut self.replay_cache),
+            Some(now),
+            30_000,
+            86_400_000,
+            None,
+        );
+        let audit_entry =
+            self.append_session_audit(&session_id, &hook, &eval_payload, &decision, &clock);
+        let disposition = decision
+            .get("disposition")
+            .and_then(Value::as_str)
+            .unwrap_or("deny")
+            .to_owned();
+
+        let mut ask_id = String::new();
+        if disposition == "ask" {
+            ask_id = format!("ask-{seq}");
+            self.asks.insert(
+                ask_id.clone(),
+                json!({
+                    "askId": ask_id,
+                    "dispatchId": eff_dispatch_id,
+                    "sessionId": session_id,
+                    "hook": hook,
+                    "reason": decision.get("reason").cloned().unwrap_or(json!("")),
+                    "requestHash": audit_entry.get("requestHash").cloned().unwrap_or(Value::Null),
+                    "policyDigest": decision.get("policyDigest").cloned().unwrap_or(Value::Null),
+                    "preparer": preparer,
+                    "status": "pending",
+                }),
+            );
+            self.ask_order.push_back(ask_id.clone());
+            while self.ask_order.len() > 256 {
+                if let Some(old) = self.ask_order.pop_front() {
+                    self.asks.remove(&old);
+                }
+            }
+        }
+
+        let task_id = format!("task-{seq}");
+        let task_state = match disposition.as_str() {
+            "ask" => "TASK_STATE_INPUT_REQUIRED",
+            "deny" => "TASK_STATE_FAILED",
+            _ => "TASK_STATE_COMPLETED",
+        };
+        let task_obj = json!({
+            "id": task_id,
+            "contextId": session_id,
+            "status": { "state": task_state },
+            "artifacts": [
+                {
+                    "artifactId": format!("art-{seq}"),
+                    "parts": [{ "data": { "accepted": disposition == "allow", "disposition": disposition } }],
+                    "metadata": { RE_EXTENSION_URI: ext },
+                }
+            ],
+        });
+        self.tasks.insert(task_id.clone(), task_obj.clone());
+        self.task_order.push_back(task_id);
+        while self.task_order.len() > 256 {
+            if let Some(old) = self.task_order.pop_front() {
+                self.tasks.remove(&old);
+            }
+        }
+
+        match disposition.as_str() {
+            "deny" => (
+                StatusCode::FORBIDDEN,
+                Self::jsonrpc_error(
+                    rpc_id,
+                    -32001,
+                    "Policy denied request",
+                    Some(json!({ "decision": decision, "audit": audit_entry })),
+                ),
+                None,
+            ),
+            "ask" => {
+                let d_upd = if dispatch_id.is_empty() {
+                    None
+                } else {
+                    Some((dispatch_id, "parked".to_owned()))
+                };
+                (
+                    StatusCode::OK,
+                    Self::jsonrpc_ok(
+                        rpc_id,
+                        json!({
+                            "task": task_obj,
+                            "askId": ask_id,
+                            "decision": decision,
+                            "audit": audit_entry,
+                        }),
+                    ),
+                    d_upd,
+                )
+            }
+            _ => (
+                StatusCode::OK,
+                Self::jsonrpc_ok(
+                    rpc_id,
+                    json!({
+                        "task": task_obj,
+                        "decision": decision,
+                        "audit": audit_entry,
+                    }),
+                ),
+                None,
+            ),
+        }
+    }
+}
+
+// ── Axum Route Handlers ─────────────────────────────────────────────────────
+
+pub(crate) async fn agent_card(State(pe): State<SharedPe>, headers: HeaderMap) -> Answer {
+    let a2a = Arc::clone(&read(&pe)?.a2a);
+    let base_url = headers
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.is_empty())
+        .map(|h| format!("https://{h}"));
+    let guard = a2a
+        .lock()
+        .map_err(|_| error_response(EngineError::internal("a2a lock poisoned")))?;
+    Ok(Json(guard.agent_card(base_url.as_deref())))
+}
+
+pub(crate) async fn status(State(pe): State<SharedPe>) -> Answer {
+    let a2a = Arc::clone(&read(&pe)?.a2a);
+    let guard = a2a
+        .lock()
+        .map_err(|_| error_response(EngineError::internal("a2a lock poisoned")))?;
+    Ok(Json(guard.status_json()))
+}
+
+pub(crate) async fn list_asks(
+    State(pe): State<SharedPe>,
+    axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>,
+) -> Answer {
+    let a2a = Arc::clone(&read(&pe)?.a2a);
+    let sf = query.get("status").map(String::as_str);
+    let guard = a2a
+        .lock()
+        .map_err(|_| error_response(EngineError::internal("a2a lock poisoned")))?;
+    Ok(Json(guard.list_asks(sf)))
+}
+
+pub(crate) async fn resolve_ask(
+    State(pe): State<SharedPe>,
+    Path(ask_id): Path<String>,
+    body: Bytes,
+) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
+    let body = body_of(&body)?;
+    let a2a = Arc::clone(&read(&pe)?.a2a);
+    let (status_code, resp_body, dispatch_update) = {
+        let mut guard = a2a
+            .lock()
+            .map_err(|_| error_response(EngineError::internal("a2a lock poisoned")))?;
+        guard.resolve_ask(&ask_id, &body)
+    };
+    if let Some((dispatch_id, next_st)) = dispatch_update
+        && let Ok(mut engine) = write(&pe)
+    {
+        let _ = engine.update_dispatch_record(&dispatch_id, &json!({ "status": next_st }));
+    }
+    Ok((status_code, Json(resp_body)))
+}
+
+pub(crate) async fn rpc(
+    State(pe): State<SharedPe>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
+    let body = body_of(&body)?;
+    let a2a = Arc::clone(&read(&pe)?.a2a);
+    let (status_code, resp_body, dispatch_update) = {
+        let mut guard = a2a
+            .lock()
+            .map_err(|_| error_response(EngineError::internal("a2a lock poisoned")))?;
+        guard.handle_rpc(&headers, &body)
+    };
+    if let Some((dispatch_id, next_st)) = dispatch_update
+        && let Ok(mut engine) = write(&pe)
+    {
+        let _ = engine.update_dispatch_record(&dispatch_id, &json!({ "status": next_st }));
+    }
+    Ok((status_code, Json(resp_body)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::{Body, to_bytes};
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    #[test]
+    fn jcs_audit_chain_and_verdict_signing_match_golden_fixtures() {
+        let jcs_input: Value = serde_json::from_str(
+            r#"{"z":1.0,"a":"café","b":-0.0,"nested":{"k2":[true,false,null],"k1":42}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            jcs(&jcs_input),
+            r#"{"a":"café","b":0,"nested":{"k1":42,"k2":[true,false,null]},"z":1}"#
+        );
+        assert_eq!(
+            sha256_jcs(&jcs_input),
+            "3e6913e93d2d99c64a89dac3380ae67e749407faeabdb3d2baedde717fc19b4c"
+        );
+
+        let master_key = sha256_raw(b"re-a2a-v0.1-fixture-master");
+        let instance_key = sha256_raw(b"re-a2a-v0.1-fixture-instance");
+        let session_key = derive_session_key(&master_key, "disp-42");
+        let steps: Vec<Value> = serde_json::from_str(
+            r#"[
+                {"hook":"steps/sessionStart","disposition":"allow","reason":"session-open","policyDigest":"cb61a963c6ded526ee784279f6f574760425049326c8a5331d8e4cada93861f3","klineRef":"kline-ifrs-99","clock":{"instance":"inst-cpp-1-0001","lamport":100,"step":1},"requestPayload":{"sessionId":"disp-42","step":1},"entry":{"event":"sessionStart"}},
+                {"hook":"steps/sessionEnd","disposition":"allow","reason":"session-seal","policyDigest":"cb61a963c6ded526ee784279f6f574760425049326c8a5331d8e4cada93861f3","klineRef":"kline-ifrs-99","clock":{"instance":"inst-cpp-1-0001","lamport":105,"step":2},"requestPayload":{"sessionId":"disp-42","step":2},"entry":{"event":"sessionEnd"}}
+            ]"#,
+        )
+        .unwrap();
+
+        let chain = build_audit_chain(&steps, Some(&session_key));
+        assert_eq!(chain.len(), 2);
+        assert_eq!(
+            chain[0]["chainHash"],
+            "a1b1d844757e959b534cb1efd97c1dd4544ad551bf91b17b31ca1608cc65513c"
+        );
+        assert_eq!(
+            chain[0]["signature"],
+            "ad12c69b15e410c3ad51921c61d91c9994fddd5c3884a68bdcc0170dddfc74b4"
+        );
+        assert_eq!(
+            chain[1]["chainHash"],
+            "b49bf9e3393a17b62849d78198f62d1aa1cb7c4e43fbdc6b7d6f48ab1a696c17"
+        );
+        assert_eq!(
+            chain[1]["signature"],
+            "ed40a9cfe63762a0181afd5e497d19cafaab542be4827383f806d7c2299247d4"
+        );
+        assert!(verify_audit_chain(&chain, Some(&session_key)).is_empty());
+
+        let mut tampered = chain.clone();
+        tampered[0]["signature"] = json!("f".repeat(64));
+        assert!(!verify_audit_chain(&tampered, Some(&session_key)).is_empty());
+
+        let vote = json!({
+            "voteId": "vote-77",
+            "instanceUuid": "inst-cpp-1-0001",
+            "corpusDigest": "c".repeat(64),
+            "contextDigest": "d".repeat(64),
+            "verdict": "allow",
+            "chainHash": chain[1]["chainHash"],
+        });
+        let sig = sign_instance_verdict(&instance_key, &vote);
+        assert_eq!(
+            sig,
+            "2c6818d8dd9bb442fdcc2b9dd1a93ffece8209e4bdf8b89c6e6dd1476d531479"
+        );
+        assert!(verify_instance_verdict(&instance_key, &vote, &sig));
+        assert!(!verify_instance_verdict(
+            &instance_key,
+            &vote,
+            &"0".repeat(64)
+        ));
+    }
+
+    #[test]
+    fn policy_evaluator_matches_golden_and_negative_fixtures() {
+        let clock = json!({ "instance": "inst-cpp-1-0001", "lamport": 200, "step": 3 });
+        let pol: Value = serde_json::from_str(
+            r#"{
+                "policyVersion":"re-a2a-policy-v0.1",
+                "default":{"disposition":"deny","reason":"no-rule"},
+                "rules":[
+                    {"id":"allow-reply-from-langstack","hook":"steps/userMessage",
+                     "when":{"all":[{"field":"caller.service","op":"eq","value":"localLangChainStack"},{"field":"extension.dispatch.skill","op":"in","value":["re.reply"]}]},
+                     "then":{"disposition":"allow","reason":"langstack-reply"}},
+                    {"id":"ask-high-risk-trigger","hook":"steps/agentTrigger",
+                     "when":{"field":"target.tier","op":"eq","value":"privileged"},
+                     "then":{"disposition":"ask","reason":"requires-distinct-approver"}},
+                    {"id":"allow-commit","hook":"steps/memoryStore",
+                     "when":{"field":"caller.service","op":"eq","value":"localLangChainStack"},
+                     "then":{"disposition":"allow","reason":"commit-ok"}}
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert!(validate_policy(&pol, false).is_empty());
+        assert_eq!(
+            policy_digest(&pol),
+            "cb61a963c6ded526ee784279f6f574760425049326c8a5331d8e4cada93861f3"
+        );
+
+        let (d1, _) = evaluate_policy(
+            Some(&pol),
+            "steps/userMessage",
+            &json!({"request":{"requestId":"req-1","sessionId":"disp-42"},"caller":{"service":"localLangChainStack"},"extension":{"dispatch":{"skill":"re.reply"}}}),
+            Some(&clock),
+            None,
+            None,
+            30_000,
+            86_400_000,
+            None,
+        );
+        assert_eq!(d1["disposition"], "allow");
+        assert_eq!(d1["reason"], "langstack-reply");
+
+        let (d2, _) = evaluate_policy(
+            Some(&pol),
+            "steps/agentTrigger",
+            &json!({"request":{"requestId":"req-2","sessionId":"disp-42"},"target":{"tier":"privileged"}}),
+            Some(&clock),
+            None,
+            None,
+            30_000,
+            86_400_000,
+            None,
+        );
+        assert_eq!(d2["disposition"], "ask");
+
+        let (d3, _) = evaluate_policy(
+            Some(&pol),
+            "steps/userMessage",
+            &json!({"request":{"requestId":"req-3","sessionId":"disp-42"},"caller":{"service":"other"}}),
+            Some(&clock),
+            None,
+            None,
+            30_000,
+            86_400_000,
+            None,
+        );
+        assert_eq!(d3["disposition"], "deny");
+
+        let (d4, eff) = evaluate_policy(
+            Some(&pol),
+            "steps/memoryStore",
+            &json!({"request":{"requestId":"req-4","sessionId":"disp-42"},"caller":{"service":"localLangChainStack"},"values":{"risk":0.75}}),
+            Some(&clock),
+            None,
+            None,
+            30_000,
+            86_400_000,
+            None,
+        );
+        assert_eq!(d4["disposition"], "allow");
+        assert_eq!(eff["values"]["risk"], 0.75);
+
+        let (fc, _) = evaluate_policy(
+            None,
+            "steps/userMessage",
+            &json!({}),
+            None,
+            None,
+            None,
+            30_000,
+            86_400_000,
+            None,
+        );
+        assert_eq!(fc["reason"], "missing_policy_fail_closed");
+
+        let bad_mod = json!({
+            "policyVersion": "re-a2a-policy-v0.1",
+            "default": {"disposition": "deny", "reason": "no-rule"},
+            "rules": [
+                {"id": "b1", "hook": "steps/memoryStore", "when": {"field": "caller.service", "op": "eq", "value": "localLangChainStack"}, "then": {"disposition": "modify", "redact": ["prompt.text"]}},
+                {"id": "b2", "hook": "steps/userMessage", "when": {"field": "caller.service", "op": "eq", "value": "localLangChainStack"}, "then": {"disposition": "modify", "redact": ["values.risk"]}}
+            ]
+        });
+        assert!(!validate_policy(&bad_mod, false).is_empty());
+        assert_eq!(
+            evaluate_policy(Some(&bad_mod), "steps/memoryStore", &json!({"request":{"requestId":"m1","sessionId":"s2"},"caller":{"service":"localLangChainStack"}}), None, None, None, 30_000, 86_400_000, None).0["reason"],
+            "modify_unsupported"
+        );
+        assert_eq!(
+            evaluate_policy(Some(&bad_mod), "steps/userMessage", &json!({"request":{"requestId":"m2","sessionId":"s2"},"caller":{"service":"localLangChainStack"}}), None, None, None, 30_000, 86_400_000, None).0["reason"],
+            "modify_immutable_field_refused"
+        );
+
+        let bad_sla = json!({
+            "policyVersion": "re-a2a-policy-v0.1",
+            "default": {"disposition": "deny"},
+            "rules": [{"id": "bad", "hook": "steps/agentTrigger", "when": {"field": "slaSeconds", "op": "eq", "value": 60}, "then": {"disposition": "allow"}}]
+        });
+        assert!(!validate_policy(&bad_sla, false).is_empty());
+
+        let mut rc = ReplayCache::default();
+        let r_pol = json!({
+            "policyVersion": "re-a2a-policy-v0.1",
+            "default": {"disposition": "deny", "reason": "no-rule"},
+            "rules": [{"id": "ok", "hook": "steps/userMessage", "when": {"field": "caller.service", "op": "eq", "value": "localLangChainStack"}, "then": {"disposition": "allow", "reason": "ok"}}]
+        });
+        let p1 = json!({"request":{"requestId":"r1","sessionId":"sr","nonce":"n1","timestampMs":1765056000000_i64},"caller":{"service":"localLangChainStack"}});
+        let p_skew = json!({"request":{"requestId":"r2","sessionId":"sr","nonce":"n2","timestampMs":1765055000000_i64},"caller":{"service":"localLangChainStack"}});
+        assert_eq!(
+            evaluate_policy(
+                Some(&r_pol),
+                "steps/userMessage",
+                &p1,
+                None,
+                Some(&mut rc),
+                Some(1_765_056_000_000),
+                30_000,
+                86_400_000,
+                None
+            )
+            .0["disposition"],
+            "allow"
+        );
+        assert_eq!(
+            evaluate_policy(
+                Some(&r_pol),
+                "steps/userMessage",
+                &p1,
+                None,
+                Some(&mut rc),
+                Some(1_765_056_000_000),
+                30_000,
+                86_400_000,
+                None
+            )
+            .0["reason"],
+            "replay_detected"
+        );
+        assert_eq!(
+            evaluate_policy(
+                Some(&r_pol),
+                "steps/userMessage",
+                &p_skew,
+                None,
+                Some(&mut rc),
+                Some(1_765_056_000_000),
+                30_000,
+                86_400_000,
+                None
+            )
+            .0["reason"],
+            "clock_skew"
+        );
+    }
+
+    #[tokio::test]
+    async fn k2_routes_enforce_distinct_approver_and_asks_lifecycle() {
+        let app = pe_app(PerceptionEngine::new(4));
+
+        let card_req = Request::builder()
+            .method("GET")
+            .uri("/.well-known/agent-card.json")
+            .body(Body::empty())
+            .unwrap();
+        let card_resp = app.clone().oneshot(card_req).await.unwrap();
+        assert_eq!(card_resp.status(), StatusCode::OK);
+        let card_json: Value =
+            serde_json::from_slice(&to_bytes(card_resp.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(card_json["version"], "1.0.1");
+
+        let ask_req = Request::builder()
+            .method("POST")
+            .uri("/a2a")
+            .header("content-type", "application/json")
+            .header("a2a-version", "1.0")
+            .header("a2a-extensions", RE_EXTENSION_URI)
+            .body(Body::from(json!({
+                "jsonrpc": "2.0", "id": "rpc-1", "method": "message/send",
+                "params": {"message": {"messageId": "m-1", "contextId": "sess-1",
+                    "metadata": {RE_EXTENSION_URI: {"dispatch": {"dispatchId": "d-1", "preparer": "prep-1", "requiresApproval": true}}}}}
+            }).to_string()))
+            .unwrap();
+        let ask_resp = app.clone().oneshot(ask_req).await.unwrap();
+        assert_eq!(ask_resp.status(), StatusCode::OK);
+        let ask_json: Value =
+            serde_json::from_slice(&to_bytes(ask_resp.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        let ask_id = ask_json["result"]["askId"].as_str().unwrap().to_owned();
+
+        let self_req = Request::builder()
+            .method("POST")
+            .uri(format!("/api/integrations/a2a/asks/{ask_id}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"decision":"approve","approver":"prep-1"}).to_string(),
+            ))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(self_req).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let ok_req = Request::builder()
+            .method("POST")
+            .uri(format!("/api/integrations/a2a/asks/{ask_id}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"decision":"approve","approver":"rev-2"}).to_string(),
+            ))
+            .unwrap();
+        let ok_resp = app.clone().oneshot(ok_req).await.unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+    }
+}

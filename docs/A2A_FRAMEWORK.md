@@ -1,0 +1,19 @@
+> Authority: RealityEngine_CI `docs/A2A_FRAMEWORK_SPEC.md`, version
+> `re-a2a-v0.1`. Where this document and the specification differ, the
+> specification wins, and the difference is a defect here.
+
+# RealityEngine_Rust A2A Framework Resolution
+
+- **Pinned Versions:** `re-a2a-v0.1` | A2A `1.0.1` | OWASP ACS `0.1.5` | RFC 8785 JCS
+- **Specification Tag:** [re-a2a-v0.1](https://github.com/jateeter/RealityEngine_CI/blob/re-a2a-v0.1/docs/A2A_FRAMEWORK_SPEC.md)
+- **Conformance Verification:** `python3 ../RealityEngine_CI/conformance/a2a/harness/driver.py --pe-url <pe_url>`
+
+## In-Process Interface Mapping (§ 3)
+- **Agent directory (`resolve`):** `A2AService::load_directory` in `src/pe/a2a.rs` reading `RE_A2A_DIRECTORY_PATH` (fallback `INTEGRATIONS_CONFIG` / `config/integrations.json`).
+- **Ingress & JSON-RPC handler (`accept`):** Axum handlers `agent_card`, `rpc`, `status`, `list_asks`, and `resolve_ask` wired in `src/pe/mod.rs` (`GET /.well-known/agent-card.json`, `POST /a2a`, `GET /api/integrations/a2a/status`, `GET /api/integrations/a2a/asks`, `POST /api/integrations/a2a/asks/{id}`).
+- **Governance port (`decide`):** `validate_policy` / `evaluate_policy` (`re-a2a-policy-v0.1` fail-closed table evaluator, replay cache, forbidden field checks, `modify_unsupported` / `modify_immutable_field_refused`).
+- **Audit (`open`/`append`/`seal` + verdict sign):** `derive_session_key`, `build_audit_chain`, `verify_audit_chain`, and `sign_instance_verdict` / `verify_instance_verdict` reusing `crate::kline::{jcs, sha256_hex}` and `ring::{hmac, digest, rand, constant_time}`.
+- **Dispatch ledger status transitions:** `update_dispatch_record` (`PATCH /api/dispatch/records/:id`) supports `parked` and `unparked` dispositions triggered by `ask` and `POST /api/integrations/a2a/asks/:id`.
+
+## Recorded Deviations (if any)
+- None.

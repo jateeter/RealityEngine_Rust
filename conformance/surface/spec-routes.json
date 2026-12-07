@@ -4,18 +4,18 @@
   "source": {
     "repository": "jateeter/RealityEngine_CI",
     "path": "SURFACE_SPEC.md",
-    "commit": "18af485a5fbb8c24767d1418ed901f68ca975311",
-    "sha256": "5ba204860f90edc26df8f90d1868c3b070da5e97e70240c533bd115d53ce3d2b"
+    "commit": "516ce7531896458121209643815f9ecf3a91d72e",
+    "sha256": "7688f3d1afdeec7c8b9656e217168f4995122812be1efc657dea914210c813b4"
   },
   "excluded": [
     "Manager (Visualizer) Surface: Manager's surface, not an engine's"
   ],
   "counts": {
     "RE": 97,
-    "PE": 54,
+    "PE": 59,
     "RE-phase2": 6
   },
-  "routesSha256": "75e52b6697e14cbf081bfe7896960a7b84fb8950d19b52cf2b84a6144c44750f",
+  "routesSha256": "fc2c71dc938dd75361bf46b9ddf4589062e29a8ea0c4b75a1aa756cb03ba1767",
   "routes": [
     {
       "id": "RE GET /",
@@ -1090,12 +1090,52 @@
       "specLine": 3206
     },
     {
+      "id": "PE GET /.well-known/agent-card.json",
+      "layer": "PE",
+      "group": "Integrations",
+      "method": "GET",
+      "path": "/.well-known/agent-card.json",
+      "specLine": 3207
+    },
+    {
+      "id": "PE POST /a2a",
+      "layer": "PE",
+      "group": "Integrations",
+      "method": "POST",
+      "path": "/a2a",
+      "specLine": 3208
+    },
+    {
+      "id": "PE GET /api/integrations/a2a/status",
+      "layer": "PE",
+      "group": "Integrations",
+      "method": "GET",
+      "path": "/api/integrations/a2a/status",
+      "specLine": 3209
+    },
+    {
+      "id": "PE GET /api/integrations/a2a/asks",
+      "layer": "PE",
+      "group": "Integrations",
+      "method": "GET",
+      "path": "/api/integrations/a2a/asks",
+      "specLine": 3210
+    },
+    {
+      "id": "PE POST /api/integrations/a2a/asks/:id",
+      "layer": "PE",
+      "group": "Integrations",
+      "method": "POST",
+      "path": "/api/integrations/a2a/asks/:id",
+      "specLine": 3211
+    },
+    {
       "id": "PE GET /api/dispatch/ledger",
       "layer": "PE",
       "group": "Dispatch & Triggers",
       "method": "GET",
       "path": "/api/dispatch/ledger",
-      "specLine": 3296
+      "specLine": 3314
     },
     {
       "id": "PE GET /api/dispatch/records/:id",
@@ -1103,7 +1143,7 @@
       "group": "Dispatch & Triggers",
       "method": "GET",
       "path": "/api/dispatch/records/:id",
-      "specLine": 3297
+      "specLine": 3315
     },
     {
       "id": "PE PATCH /api/dispatch/records/:id",
@@ -1111,7 +1151,7 @@
       "group": "Dispatch & Triggers",
       "method": "PATCH",
       "path": "/api/dispatch/records/:id",
-      "specLine": 3298
+      "specLine": 3316
     },
     {
       "id": "PE POST /api/dispatch/records/:id/replay",
@@ -1119,7 +1159,7 @@
       "group": "Dispatch & Triggers",
       "method": "POST",
       "path": "/api/dispatch/records/:id/replay",
-      "specLine": 3299
+      "specLine": 3317
     },
     {
       "id": "PE GET /api/triggers/status",
@@ -1127,7 +1167,7 @@
       "group": "Dispatch & Triggers",
       "method": "GET",
       "path": "/api/triggers/status",
-      "specLine": 3300
+      "specLine": 3318
     },
     {
       "id": "PE POST /api/frames/requests",
@@ -1135,7 +1175,7 @@
       "group": "Dispatch & Triggers",
       "method": "POST",
       "path": "/api/frames/requests",
-      "specLine": 3441
+      "specLine": 3459
     },
     {
       "id": "PE GET /api/frames/started",
@@ -1143,7 +1183,7 @@
       "group": "Dispatch & Triggers",
       "method": "GET",
       "path": "/api/frames/started",
-      "specLine": 3442
+      "specLine": 3460
     },
     {
       "id": "PE GET /api/mqtt/status",
@@ -1151,7 +1191,7 @@
       "group": "MQTT Bridge",
       "method": "GET",
       "path": "/api/mqtt/status",
-      "specLine": 3550
+      "specLine": 3568
     },
     {
       "id": "PE GET /api/mqtt/mappings",
@@ -1159,7 +1199,7 @@
       "group": "MQTT Bridge",
       "method": "GET",
       "path": "/api/mqtt/mappings",
-      "specLine": 3551
+      "specLine": 3569
     },
     {
       "id": "PE PUT /api/mqtt/mappings",
@@ -1167,7 +1207,7 @@
       "group": "MQTT Bridge",
       "method": "PUT",
       "path": "/api/mqtt/mappings",
-      "specLine": 3552
+      "specLine": 3570
     },
     {
       "id": "PE POST /api/mqtt/enable",
@@ -1175,7 +1215,7 @@
       "group": "MQTT Bridge",
       "method": "POST",
       "path": "/api/mqtt/enable",
-      "specLine": 3553
+      "specLine": 3571
     },
     {
       "id": "PE POST /api/mqtt/disable",
@@ -1183,7 +1223,7 @@
       "group": "MQTT Bridge",
       "method": "POST",
       "path": "/api/mqtt/disable",
-      "specLine": 3554
+      "specLine": 3572
     },
     {
       "id": "PE SSE /api/events",
@@ -1191,7 +1231,7 @@
       "group": "Streaming",
       "method": "SSE",
       "path": "/api/events",
-      "specLine": 3560
+      "specLine": 3578
     },
     {
       "id": "PE WS /ws",
@@ -1199,7 +1239,7 @@
       "group": "Streaming",
       "method": "WS",
       "path": "/ws",
-      "specLine": 3561
+      "specLine": 3579
     },
     {
       "id": "PE GET /api/isre-composition",
@@ -1207,7 +1247,7 @@
       "group": "ISRE Composition",
       "method": "GET",
       "path": "/api/isre-composition",
-      "specLine": 3570
+      "specLine": 3588
     },
     {
       "id": "PE GET /api/isre-composition/stats",
@@ -1215,7 +1255,7 @@
       "group": "ISRE Composition",
       "method": "GET",
       "path": "/api/isre-composition/stats",
-      "specLine": 3571
+      "specLine": 3589
     },
     {
       "id": "PE POST /api/isre-composition/export",
@@ -1223,7 +1263,7 @@
       "group": "ISRE Composition",
       "method": "POST",
       "path": "/api/isre-composition/export",
-      "specLine": 3572
+      "specLine": 3590
     },
     {
       "id": "RE-phase2 POST /api/runtime/snapshot",
@@ -1231,7 +1271,7 @@
       "group": "Routes",
       "method": "POST",
       "path": "/api/runtime/snapshot",
-      "specLine": 5035
+      "specLine": 5053
     },
     {
       "id": "RE-phase2 GET /api/runtime/snapshots",
@@ -1239,7 +1279,7 @@
       "group": "Routes",
       "method": "GET",
       "path": "/api/runtime/snapshots",
-      "specLine": 5036
+      "specLine": 5054
     },
     {
       "id": "RE-phase2 GET /api/runtime/snapshot/:id",
@@ -1247,7 +1287,7 @@
       "group": "Routes",
       "method": "GET",
       "path": "/api/runtime/snapshot/:id",
-      "specLine": 5037
+      "specLine": 5055
     },
     {
       "id": "RE-phase2 POST /api/runtime/restore",
@@ -1255,7 +1295,7 @@
       "group": "Routes",
       "method": "POST",
       "path": "/api/runtime/restore",
-      "specLine": 5038
+      "specLine": 5056
     },
     {
       "id": "RE-phase2 DELETE /api/runtime/snapshot/:id",
@@ -1263,7 +1303,7 @@
       "group": "Routes",
       "method": "DELETE",
       "path": "/api/runtime/snapshot/:id",
-      "specLine": 5039
+      "specLine": 5057
     },
     {
       "id": "RE-phase2 POST /api/runtime/snapshots/nearest",
@@ -1271,7 +1311,7 @@
       "group": "Routes",
       "method": "POST",
       "path": "/api/runtime/snapshots/nearest",
-      "specLine": 5040
+      "specLine": 5058
     }
   ]
 }
