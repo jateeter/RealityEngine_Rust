@@ -11,9 +11,8 @@
 //! `src/tls.lisp`, Scala `LaneTls`): the internal-peer rule, the PE's device
 //! routes and the 403 body. A difference would read as a divergence.
 //!
-//! The crypto provider is rustls' `ring`, chosen so the build needs no C
-//! toolchain beyond `cc`. It has no X25519MLKEM768, so this follower uses the
-//! profile's fallback groups and says so at startup.
+//! The crypto provider is rustls' `aws_lc_rs` (migrated from `ring` in #109).
+//! `#110` follows up to advertise `X25519MLKEM768` alongside the fallback groups.
 
 use axum::Router;
 use axum::body::Body;
@@ -21,7 +20,7 @@ use axum::extract::Request;
 use axum::http::{StatusCode, header};
 use axum::middleware::Next;
 use axum::response::Response;
-use rustls::crypto::{CryptoProvider, ring};
+use rustls::crypto::{CryptoProvider, aws_lc_rs};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
@@ -41,8 +40,8 @@ pub const PE_DEVICE_ROUTES: [&str; 3] = [
     "/api/integrations/healthkit/scope",
 ];
 
-/// The groups this build negotiates: the profile's fallback, since `ring` has
-/// no X25519MLKEM768.
+/// The groups this build currently negotiates: fallback profile groups until
+/// `X25519MLKEM768` is enabled in `#110`.
 pub const GROUPS: &str = "X25519:secp384r1";
 
 #[derive(Clone, Debug)]
@@ -83,10 +82,10 @@ pub fn lane_on() -> bool {
     env("RE_TLS_CA").is_some()
 }
 
-/// `ring` held to the profile: TLS 1.3 suites AES-256-GCM and ChaCha20, groups
-/// X25519 and secp384r1.
+/// `aws_lc_rs` held to the profile: TLS 1.3 suites AES-256-GCM and ChaCha20,
+/// groups X25519 and secp384r1 (hybrid `X25519MLKEM768` follows in `#110`).
 pub fn provider() -> Arc<CryptoProvider> {
-    let base = ring::default_provider();
+    let base = aws_lc_rs::default_provider();
     let suites = base
         .cipher_suites
         .iter()
@@ -352,9 +351,7 @@ pub fn startup_line(port: u16, device_routes: bool) -> String {
     } else {
         "client certificate required"
     };
-    format!(
-        "listening on {port} (TLS 1.3, {req}, groups {GROUPS} - this build's ring provider has no X25519MLKEM768)"
-    )
+    format!("listening on {port} (TLS 1.3, {req}, groups {GROUPS})")
 }
 
 /// Serve `router` over TLS on `listener`: no plaintext listener beside it. A
@@ -674,7 +671,7 @@ mod tests {
         );
         let tls12 = client_with(
             &dir,
-            Arc::new(ring::default_provider()),
+            Arc::new(aws_lc_rs::default_provider()),
             &[&rustls::version::TLS12],
             Some("rust-1"),
         );
@@ -682,7 +679,7 @@ mod tests {
             !raw_get(re, "/health", tls12).await.contains("200"),
             "TLS 1.2"
         );
-        let mut aes128 = ring::default_provider();
+        let mut aes128 = aws_lc_rs::default_provider();
         aes128
             .cipher_suites
             .retain(|s| s.suite() == rustls::CipherSuite::TLS13_AES_128_GCM_SHA256);

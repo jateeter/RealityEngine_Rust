@@ -5,10 +5,10 @@
 
 use super::*;
 use crate::kline::{jcs, sha256_hex};
+use aws_lc_rs::digest;
+use aws_lc_rs::hmac;
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use axum::http::HeaderMap;
-use ring::digest;
-use ring::hmac;
-use ring::rand::{SecureRandom, SystemRandom};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 pub const RE_A2A_VERSION: &str = "re-a2a-v0.1";

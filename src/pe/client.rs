@@ -26,9 +26,13 @@ fn connector() -> HttpsConnector<HttpConnector> {
             let builder = match builder.with_native_roots() {
                 Ok(builder) => builder,
                 Err(_) => hyper_rustls::HttpsConnectorBuilder::new().with_tls_config(
-                    rustls::ClientConfig::builder()
-                        .with_root_certificates(rustls::RootCertStore::empty())
-                        .with_no_client_auth(),
+                    rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+                        rustls::crypto::aws_lc_rs::default_provider(),
+                    ))
+                    .with_safe_default_protocol_versions()
+                    .expect("aws-lc-rs supports default protocol versions")
+                    .with_root_certificates(rustls::RootCertStore::empty())
+                    .with_no_client_auth(),
                 ),
             };
             builder.https_or_http().enable_http1().build()
