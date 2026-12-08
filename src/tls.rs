@@ -11,8 +11,9 @@
 //! `src/tls.lisp`, Scala `LaneTls`): the internal-peer rule, the PE's device
 //! routes and the 403 body. A difference would read as a divergence.
 //!
-//! The crypto provider is rustls' `aws_lc_rs` (migrated from `ring` in #109).
-//! `#110` follows up to advertise `X25519MLKEM768` alongside the fallback groups.
+//! The crypto provider is rustls' `aws_lc_rs` (migrated from `ring` in #109),
+//! advertising the full profile: `X25519MLKEM768` preferred with `X25519` and
+//! `secp384r1` fallbacks (#110).
 
 use axum::Router;
 use axum::body::Body;
@@ -40,9 +41,9 @@ pub const PE_DEVICE_ROUTES: [&str; 3] = [
     "/api/integrations/healthkit/scope",
 ];
 
-/// The groups this build currently negotiates: fallback profile groups until
-/// `X25519MLKEM768` is enabled in `#110`.
-pub const GROUPS: &str = "X25519:secp384r1";
+/// The groups this build negotiates, matching `config/transport-profile.json`:
+/// `X25519MLKEM768` preferred, with `X25519` and `secp384r1` fallbacks (#110).
+pub const GROUPS: &str = "X25519MLKEM768:X25519:secp384r1";
 
 #[derive(Clone, Debug)]
 pub struct Settings {
@@ -83,7 +84,7 @@ pub fn lane_on() -> bool {
 }
 
 /// `aws_lc_rs` held to the profile: TLS 1.3 suites AES-256-GCM and ChaCha20,
-/// groups X25519 and secp384r1 (hybrid `X25519MLKEM768` follows in `#110`).
+/// groups X25519MLKEM768 (preferred), X25519, and secp384r1 in profile order.
 pub fn provider() -> Arc<CryptoProvider> {
     let base = aws_lc_rs::default_provider();
     let suites = base
@@ -98,16 +99,14 @@ pub fn provider() -> Arc<CryptoProvider> {
             )
         })
         .collect();
-    let groups = base
-        .kx_groups
+    const WANTED_GROUPS: [rustls::NamedGroup; 3] = [
+        rustls::NamedGroup::X25519MLKEM768,
+        rustls::NamedGroup::X25519,
+        rustls::NamedGroup::secp384r1,
+    ];
+    let groups = WANTED_GROUPS
         .iter()
-        .copied()
-        .filter(|g| {
-            matches!(
-                g.name(),
-                rustls::NamedGroup::X25519 | rustls::NamedGroup::secp384r1
-            )
-        })
+        .filter_map(|wanted| base.kx_groups.iter().copied().find(|g| g.name() == *wanted))
         .collect();
     Arc::new(CryptoProvider {
         cipher_suites: suites,
@@ -745,6 +744,61 @@ mod tests {
             .await
             .contains("200"),
             "a presented untrusted certificate"
+        );
+
+        // Profile key-exchange order and live X25519MLKEM768 negotiation (#110).
+        let offered: Vec<_> = provider().kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(
+            offered,
+            vec![
+                rustls::NamedGroup::X25519MLKEM768,
+                rustls::NamedGroup::X25519,
+                rustls::NamedGroup::secp384r1,
+            ]
+        );
+        let pq_connector = tokio_rustls::TlsConnector::from(Arc::new(lane()));
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", re))
+            .await
+            .unwrap();
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let tls = pq_connector.connect(name, tcp).await.unwrap();
+        assert_eq!(
+            tls.get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(|g| g.name()),
+            Some(rustls::NamedGroup::X25519MLKEM768),
+            "lane client negotiates X25519MLKEM768"
+        );
+
+        let mut x25519_only = aws_lc_rs::default_provider();
+        x25519_only
+            .kx_groups
+            .retain(|g| g.name() == rustls::NamedGroup::X25519);
+        assert!(
+            raw_get(
+                re,
+                "/health",
+                client_with(&dir, Arc::new(x25519_only), tls13, Some("rust-1"))
+            )
+            .await
+            .contains("HTTP/1.1 200"),
+            "X25519 fallback accepted"
+        );
+
+        let mut secp256_only = aws_lc_rs::default_provider();
+        secp256_only
+            .kx_groups
+            .retain(|g| g.name() == rustls::NamedGroup::secp256r1);
+        assert!(
+            !raw_get(
+                re,
+                "/health",
+                client_with(&dir, Arc::new(secp256_only), tls13, Some("rust-1"))
+            )
+            .await
+            .contains("200"),
+            "non-profile group refused"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
