@@ -10,6 +10,8 @@ stands against the specification is `conformance/SURFACE_STATUS.md`.
 
 ## Build and run
 
+Requires Rust (`rust-toolchain.toml`), a C compiler, and `cmake` (for `aws-lc-sys`):
+
 ```sh
 cargo test
 cargo run                            # the Reality Engine
