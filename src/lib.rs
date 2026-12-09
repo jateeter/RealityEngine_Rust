@@ -29,6 +29,7 @@ pub mod participant_clock;
 pub mod pe;
 mod qdrant;
 mod runtime;
+mod semantic_audit;
 mod sequences;
 mod simulation;
 mod snapshot;
@@ -297,6 +298,10 @@ pub struct Engine {
     /// (`GET /api/machines/json/list`) and load-by-name read it.
     machines_dir: Option<std::path::PathBuf>,
     coverage: Coverage,
+    /// `re:SequenceObservation` records for `GET /api/audit/semantics`
+    /// (SEMANTIC_AUDIT_CONTRACT, #114). A reset keeps them unless asked
+    /// (`clearAudit`).
+    semantic_audit: semantic_audit::SemanticAudit,
     /// Bumped on every machine added or removed (`re_runtime_mapping_version`).
     mapping_version: u64,
     /// The instance's participant clock (RealityEngine_CI#296, #600). Never
@@ -2224,6 +2229,7 @@ impl Engine {
         self.step = 0;
         if clear_audit {
             self.history.clear();
+            self.semantic_audit.clear();
         }
     }
 
@@ -2879,7 +2885,11 @@ async fn reset(
             .unwrap_or(false);
     let mut state = engine.write().map_err(|_| error_response(lock_error()))?;
     state.reset(clear_audit);
-    Ok(Json(json!({ "success": true, "message": "engine reset" })))
+    Ok(Json(json!({
+        "success": true,
+        "message": "engine reset",
+        "auditCleared": clear_audit,
+    })))
 }
 
 pub fn app(engine: Engine) -> Router {
@@ -3013,6 +3023,7 @@ pub fn app(engine: Engine) -> Router {
             get(simulation::history),
         )
         .route("/api/engine/reset", post(reset))
+        .route("/api/audit/semantics", get(semantic_audit::audit_semantics))
         .route("/api/runtime/metrics", get(runtime::metrics))
         .route("/api/runtime/vector-space", get(runtime::vector_space))
         .route(
@@ -3351,6 +3362,77 @@ mod tests {
                 }]
             }
         })
+    }
+
+    /// SEMANTIC_AUDIT_CONTRACT.md (#114): a step records one
+    /// re:SequenceObservation per matched step; the completing one carries the
+    /// determination; a reset keeps the trail unless `clearAudit` asks.
+    #[tokio::test]
+    async fn steps_leave_a_semantic_audit_trail_that_only_clear_audit_resets() {
+        let mut definition = machine_definition();
+        definition["machine"]["sequences"][0]["events"][1]["outputEvents"][0]["metadata"] =
+            json!({ "action": "emergency-dispatch", "ragStatusCode": "RED" });
+        let mut engine = Engine::new(8);
+        engine.load_machine(definition).unwrap();
+        let app = app(engine);
+
+        let (status, empty) = send(&app, "GET", "/api/audit/semantics", None).await;
+        assert_eq!(status, StatusCode::OK, "an empty trail is 200, never 404");
+        assert_eq!(empty, json!({ "records": [], "count": 0 }));
+
+        for value in [1.0, 0.0] {
+            let mut vector = vec![0.0; 8];
+            vector[0] = value;
+            send(
+                &app,
+                "POST",
+                "/api/perceive",
+                Some(json!({ "vector": vector })),
+            )
+            .await;
+        }
+        let (_, trail) = send(&app, "GET", "/api/audit/semantics", None).await;
+        let records = trail["records"].as_array().unwrap();
+        assert_eq!(trail["count"], json!(records.len()));
+        let last = records.last().unwrap();
+        assert_eq!(last["type"], "re:SequenceObservation");
+        assert_eq!(last["machineName"], "two-step");
+        assert_eq!(last["sequenceId"], "sequence");
+        assert_eq!(last["stepId"], "finish");
+        assert_eq!(last["completed"], true);
+        assert_eq!(last["actionCode"], "emergency-dispatch");
+        assert_eq!(last["ragStatus"], "RED");
+        assert_eq!(
+            last["machineIri"],
+            Value::Null,
+            "no semantics manifest here"
+        );
+        let first = &records[0];
+        assert_eq!(
+            (first["stepId"].clone(), first["completed"].clone()),
+            (json!("start"), json!(false))
+        );
+        assert_eq!(first["actionCode"], Value::Null);
+
+        let (_, limited) = send(&app, "GET", "/api/audit/semantics?limit=1", None).await;
+        assert_eq!(
+            limited["records"],
+            json!([last]),
+            "the newest, oldest first"
+        );
+
+        let (_, kept) = send(&app, "POST", "/api/engine/reset", Some(json!({}))).await;
+        assert_eq!(kept["auditCleared"], false);
+        let (_, after) = send(&app, "GET", "/api/audit/semantics", None).await;
+        assert_eq!(
+            after["count"], trail["count"],
+            "a plain reset keeps the trail"
+        );
+
+        let (_, cleared) = send(&app, "POST", "/api/engine/reset?clearAudit=true", None).await;
+        assert_eq!(cleared["auditCleared"], true);
+        let (_, after) = send(&app, "GET", "/api/audit/semantics", None).await;
+        assert_eq!(after["count"], 0);
     }
 
     #[test]

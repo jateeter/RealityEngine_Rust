@@ -964,6 +964,8 @@ impl Engine {
             if !machine.transitions_inhibited {
                 self.coverage.record(&id, &machine.name, &transition);
             }
+            // Beside coverage, as C++ records it (SEMANTIC_AUDIT_CONTRACT).
+            self.semantic_audit.record(&id, &machine.name, &transition);
             let mapping = machine.raw.get("perceptualMapping");
             let (input_offset, input_length) = region(mapping.and_then(|m| m.get("input")));
             let (output_offset, output_length) = region(mapping.and_then(|m| m.get("output")));
