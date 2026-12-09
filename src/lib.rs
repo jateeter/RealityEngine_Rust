@@ -3530,6 +3530,33 @@ mod tests {
         (app(engine), id)
     }
 
+    /// A step reports its corpus whatever K-line capture says (SURFACE_SPEC
+    /// 1.3.0, #972). Capture is off by default, and the fingerprint was empty
+    /// there while the four other voters reported it (CI#839).
+    #[tokio::test]
+    async fn a_step_reports_its_corpus_fingerprint_with_capture_off() {
+        let (app, _) = loaded_app();
+        let (_, config) = send(&app, "GET", "/api/engine/config", None).await;
+        let capture = config["controls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "klineCapture")
+            .unwrap();
+        assert_eq!(capture["value"], json!(false), "precondition: capture off");
+        let (status, r) = send(
+            &app,
+            "POST",
+            "/api/perceive",
+            Some(json!({ "vector": vec![0.0; 8] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let fingerprint = r["corpus"]["fingerprint"].as_str().unwrap_or_default();
+        assert_eq!(fingerprint.len(), 64, "a sha256 hex digest: {r}");
+        assert_eq!(r["corpus"]["algorithm"], "sha256/resident-declared-v1");
+    }
+
     /// SURFACE_SPEC.md, "`/api/engine/config`": the five-field shape, sorted by
     /// name, with only the controls this engine acts on.
     #[tokio::test]
