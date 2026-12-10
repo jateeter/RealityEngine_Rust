@@ -219,6 +219,9 @@
       "notes": "#12: CI's regression-arbitration-retention.py passes against standalone C++ on the regression corpus (controls, windows, ?step, toggles, clock, retained bodies byte-identical); the legacy object is byte-identical to C++'s committed baseline",
       "status": "implemented"
     },
+    "RE GET /api/audit/semantics": {
+      "status": "implemented"
+    },
     "RE GET /api/buses/semantic": {
       "notes": "#13 slice 1: identical to C++ on the regression corpus (load-time output timestamps aside), fresh, after 20 steps and after a reset",
       "status": "implemented"
@@ -551,9 +554,9 @@
   },
   "schema": 1,
   "spec": {
-    "commit": "516ce7531896458121209643815f9ecf3a91d72e",
+    "commit": "d7dbb213bfaa43b0d6f81c556e68427590ad53e8",
     "path": "SURFACE_SPEC.md",
     "repository": "jateeter/RealityEngine_CI",
-    "sha256": "7688f3d1afdeec7c8b9656e217168f4995122812be1efc657dea914210c813b4"
+    "sha256": "63748d51f778f3fac2f1dd57b778febc487f22c1dcd94ca8d8dfa1fcb81e718c"
   }
 }
