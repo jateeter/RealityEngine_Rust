@@ -1285,18 +1285,20 @@ impl Engine {
             limit,
         );
         // K-lines closed at this step are stored before its completion is
-        // published (RealityEngine_CI#603).
-        if self.klines.controls.capture {
-            let (isre, osre) = pair;
-            self.capture_klines(
-                step_number as i64,
-                at.1,
-                &step.machine_results,
-                &isre,
-                &osre,
-                ops,
-            );
-        }
+        // published (RealityEngine_CI#603). Called whatever capture says:
+        // it also refreshes the corpus fingerprint and the re-deployments the
+        // step reports (#972), and returns before storing when capture is off.
+        // Gating the call left the fingerprint empty with capture off, the one
+        // field Rust disagreed on in the first five-voter run (CI#839).
+        let (isre, osre) = pair;
+        self.capture_klines(
+            step_number as i64,
+            at.1,
+            &step.machine_results,
+            &isre,
+            &osre,
+            ops,
+        );
         boundary(3);
         self.steps.publish(step_number);
         boundary(4);

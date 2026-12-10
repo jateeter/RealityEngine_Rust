@@ -5,9 +5,10 @@ parity context.
 
 ## Role
 
-This repo contains the Rust Reality Engine, a non-voting conformance follower
-measured against the behaviour C++, LSP and Scala agree on. It has no
-Perception Engine yet (#20).
+This repo contains the Rust Reality Engine and Perception Engine. Rust is a
+**voter** since 2026-12-09 (owner, RealityEngine_CI#839): quorum is 5-of-5 over
+C++, LSP, Scala, Rust and Go (RealityEngine_CI `docs/QUORUM_CONTRACT.md` v2.0),
+and a Rust disagreement is a disagreement, not a follower verdict.
 
 ## Development Rules
 

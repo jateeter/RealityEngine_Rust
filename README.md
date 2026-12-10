@@ -1,11 +1,11 @@
 # RealityEngine_Rust
 An implementation of the RealityEngine in the Rust Language providing black-box equivalence to other RealityEngine implementations.
 
-**Status.** Rust ships in `release-v0.0.2` as the image `re-rust`. It is a
-**non-voting conformance follower** (RealityEngine_CI `docs/QUORUM_CONTRACT.md`):
-it is held to what the C++, LSP and Scala engines agree on and never votes.
-Every native regression run includes it, and its verdict is shown beside the
-voters' parity results; a Rust divergence is reported, never counted. Where it
+**Status.** Rust shipped in `release-v0.0.2` as the image `re-rust`, as a
+conformance follower. From release-v0.0.3 it is a **voter** (owner, 2026-12-09,
+RealityEngine_CI#839; `docs/QUORUM_CONTRACT.md` v2.0): quorum is 5-of-5 over
+C++, LSP, Scala, Rust and Go, and a Rust divergence is a disagreement like any
+voter's. Where it
 stands against the specification is `conformance/SURFACE_STATUS.md`.
 
 ## Build and run
