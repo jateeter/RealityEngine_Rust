@@ -10,7 +10,10 @@
 //!
 //! - `expectedOutputCount`: how many process steps of the sequence emit a
 //!   non-null arbitrated output.
-//! - `expectedOutputVector`: the vector of the last output the sequence emits.
+//! - `expectedOutputVector`: what the machine presents at the last step that
+//!   emits: `mergedOutput`, its declared fold, on `POST /api/machines/:id/process`,
+//!   not the arbiter's pick (RealityEngine_Machines#503; the same oracle as
+//!   RealityEngine_CI `scripts/corpus-replay.py` and the Go R1).
 //!
 //! That reading of the two keys is this file's interpretation; no specification
 //! defines them. R2 holds the declarations against the three reference engines,
@@ -201,38 +204,27 @@ async fn replay_machine(rel_file: &str, definition: &Value, checks: &mut Checks)
                 problem = Some(format!("input region ends past eventDimension {dimension}"));
                 break;
             }
-            let mut universal = vec![0.0; dimension];
-            universal[offset..offset + values.len()].copy_from_slice(&values);
             let (status, response) = call(
                 &router,
                 "POST",
-                "/api/engine/process",
-                Some(json!({ "vector": universal })),
+                &format!("/api/machines/{id}/process"),
+                Some(json!({ "inputEvent": values })),
             )
             .await;
             if status != StatusCode::OK {
-                problem = Some(format!("POST /api/engine/process answered {status}"));
+                problem = Some(format!("POST /api/machines/:id/process answered {status}"));
                 break;
             }
-            let result = &response["result"];
+            let result = response.get("result").unwrap_or(&response);
             checks.once(
-                "key:engine-process.inputEvent",
+                "key:machine-process.inputEvent",
                 result.get("inputEvent").is_some(),
-                "result must carry inputEvent",
+                "the transition must carry inputEvent",
             );
-            for output in result["outputs"].as_array().into_iter().flatten() {
-                // SURFACE_SPEC: outputs[] is the arbitrated machine output itself.
-                let canonical = parse_vector(&output["vector"]);
-                checks.once(
-                    "shape:engine-process.outputs",
-                    canonical.is_some(),
-                    "outputs[] entries must be the arbitrated output ({vector, ...}), not a per-machine result",
-                );
-                if let Some(vector) =
-                    canonical.or_else(|| parse_vector(&output["machineOutput"]["vector"]))
-                {
-                    emitted.push(vector);
-                }
+            // A step that emitted counts once; its value is what the machine
+            // presents, the fold, which a refusing fold reports as null.
+            if !result["machineOutput"].is_null() {
+                emitted.push(parse_vector(&result["mergedOutput"]).unwrap_or_default());
             }
         }
         if let Some(problem) = problem {
