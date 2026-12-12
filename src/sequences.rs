@@ -35,10 +35,12 @@ fn event_from_json(body: &Value) -> Result<Event, EngineError> {
             None => String::new(),
             Some(name) => step::comparator(name)?.to_owned(),
         };
+        let value = element["value"].as_f64().unwrap_or(0.0);
         elements.push(Element {
-            value: element["value"].as_f64().unwrap_or(0.0),
+            value,
             comparator,
             threshold: element["threshold"].as_f64(),
+            dont_care: value == DONT_CARE_SYMBOL,
         });
     }
     let initial = body["isInitial"].as_bool().unwrap_or(false);

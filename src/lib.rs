@@ -59,9 +59,22 @@ impl EngineError {
         }
     }
 
-    fn is_not_disjoint(&self) -> bool {
+    /// SURFACE_SPEC "A machine's alphabets": a machine that misuses the
+    /// don't-care symbol -1 is refused the same way, `{error, machine, events}`.
+    fn dont_care_misuse(machine: &str, events: Vec<String>) -> Self {
+        Self {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            message: json!({ "error": "don't-care symbol misused", "machine": machine, "events": events })
+                .to_string(),
+        }
+    }
+
+    /// A machine refused at interning (not disjoint, or the don't-care symbol
+    /// misused): skipped at boot, 422 with its JSON body on a POST.
+    fn is_interning_refusal(&self) -> bool {
         self.status == StatusCode::UNPROCESSABLE_ENTITY
-            && self.message.contains("\"CESs are not disjoint\"")
+            && (self.message.contains("\"CESs are not disjoint\"")
+                || self.message.contains("\"don't-care symbol misused\""))
     }
 
     fn bad_request(message: impl Into<String>) -> Self {
@@ -99,7 +112,14 @@ struct Element {
     value: f64,
     comparator: String,
     threshold: Option<f64>,
+    /// The don't-care symbol `{"value": -1}`: not a letter of the input
+    /// alphabet, it accepts every input cell before any comparator is chosen
+    /// (SURFACE_SPEC "A machine's alphabets", RealityEngine_CI#1029).
+    dont_care: bool,
 }
+
+/// The element value that stands for "any value".
+const DONT_CARE_SYMBOL: f64 = -1.0;
 
 #[derive(Clone)]
 struct Output {
@@ -157,6 +177,11 @@ struct Machine {
     arbiter_rule: String,
     output_merge: String,
     output_alphabet_top: Option<usize>,
+    /// The machine's output alphabet as a chain: every value of its
+    /// outputEvents vectors, with 0 as its bottom, ascending (RealityEngine_CI
+    /// docs/FOLD_PLACEMENT.md, "A chain fold reads each contribution as a
+    /// member of the machine's output alphabet").
+    output_alphabet: Vec<f64>,
     raw: Value,
     /// The machine object as its corpus file or request body declared it,
     /// without what ingestion assigns (no `id`): the corpus fingerprint's input
@@ -577,6 +602,10 @@ impl Machine {
         if !bad.is_empty() {
             return Err(EngineError::not_disjoint(&name, bad));
         }
+        let bad = dont_care_violations(&sequences_json);
+        if !bad.is_empty() {
+            return Err(EngineError::dont_care_misuse(&name, bad));
+        }
         let mut sequences = BTreeMap::new();
         let mut first_event_width = 0;
 
@@ -627,10 +656,14 @@ impl Machine {
                     .and_then(Value::as_array)
                     .into_iter()
                     .flatten()
-                    .map(|element| Element {
-                        value: number(element.get("value"), 0.0),
-                        comparator: string(element.get("comparatorType"), "").to_lowercase(),
-                        threshold: element.get("threshold").and_then(Value::as_f64),
+                    .map(|element| {
+                        let value = number(element.get("value"), 0.0);
+                        Element {
+                            value,
+                            comparator: string(element.get("comparatorType"), "").to_lowercase(),
+                            threshold: element.get("threshold").and_then(Value::as_f64),
+                            dont_care: value == DONT_CARE_SYMBOL,
+                        }
                     })
                     .collect();
                 if first_event_width == 0 && !elements.is_empty() {
@@ -715,6 +748,7 @@ impl Machine {
             }
         }
         let input_length = integer(input_region.get("length"), first_event_width);
+        let output_alphabet = output_alphabet(&sequences);
         Ok(Self {
             id,
             name,
@@ -728,6 +762,7 @@ impl Machine {
                 .get("outputAlphabetTop")
                 .and_then(Value::as_u64)
                 .and_then(|top| usize::try_from(top).ok()),
+            output_alphabet,
             raw: machine_value.clone(),
             declared: {
                 let mut d = machine_value.clone();
@@ -931,7 +966,12 @@ impl Machine {
                 .iter()
                 .map(|(_, output, _)| output.vector.as_slice())
                 .collect::<Vec<_>>();
-            fold_outputs(&vectors, &self.output_merge, self.output_alphabet_top)
+            fold_outputs_over(
+                &vectors,
+                &self.output_merge,
+                self.output_alphabet_top,
+                &self.output_alphabet,
+            )
         } else {
             None
         };
@@ -1026,6 +1066,11 @@ impl Event {
             return false;
         }
         self.elements.iter().zip(input).all(|(element, &actual)| {
+            if element.dont_care {
+                // Decided before any comparator: the element's, the machine's
+                // matchAlgorithm and an override all do not apply.
+                return true;
+            }
             let comparator = overriding.unwrap_or(if element.comparator.is_empty() {
                 machine_algorithm
             } else {
@@ -1063,19 +1108,85 @@ const OUTPUT_MERGES: [&str; 10] = [
     "strong-disjunction",
 ];
 
-fn chain_member(cell: f64) -> f64 {
+/// With the machine's output alphabet (ascending, 0 first) a cell reads as its
+/// nearest member, a tie going to the larger (RealityEngine_CI
+/// docs/FOLD_PLACEMENT.md, RealityEngine_Machines#503); without one, as the
+/// nearest integer.
+fn chain_member(cell: f64, alphabet: &[f64]) -> f64 {
     const CEILING: f64 = (1u64 << 40) as f64;
-    if cell > 0.0 {
-        cell.round().min(CEILING)
-    } else {
-        0.0
+    // Not positive, NaN included, is the chain bottom.
+    if cell.is_nan() || cell <= 0.0 {
+        return 0.0;
     }
+    let Some((&first, rest)) = alphabet.split_first() else {
+        return cell.round().min(CEILING);
+    };
+    rest.iter().fold(first, |best, &member| {
+        if (member - cell).abs() <= (best - cell).abs() {
+            member
+        } else {
+            best
+        }
+    })
+}
+
+/// Every value of the machine's outputEvents vectors, with 0, ascending and unique.
+fn output_alphabet(sequences: &BTreeMap<String, Sequence>) -> Vec<f64> {
+    let mut values: Vec<f64> = std::iter::once(0.0)
+        .chain(
+            sequences
+                .values()
+                .flat_map(|sequence| sequence.events.values())
+                .flat_map(|event| event.outputs.iter())
+                .flat_map(|output| output.vector.iter().copied())
+                .filter(|value| !value.is_nan()),
+        )
+        .collect();
+    values.sort_by(f64::total_cmp);
+    values.dedup();
+    values
+}
+
+/// The ids of the events that misuse the don't-care symbol -1 (with
+/// `threshold` or `comparatorType`, or in an outputEvents vector), sorted and unique.
+fn dont_care_violations(sequences: &[Value]) -> Vec<String> {
+    let mut bad: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for seq in sequences {
+        for e in seq["events"].as_array().into_iter().flatten() {
+            let id = e["id"].as_str().unwrap_or_default().to_owned();
+            let misused_element = e["elements"].as_array().into_iter().flatten().any(|el| {
+                el.get("value").and_then(Value::as_f64) == Some(DONT_CARE_SYMBOL)
+                    && (el.get("threshold").is_some() || el.get("comparatorType").is_some())
+            });
+            let in_output = e["outputEvents"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|o| o["vector"].as_array().into_iter().flatten())
+                .any(|c| c.as_f64() == Some(DONT_CARE_SYMBOL));
+            if misused_element || in_output {
+                bad.insert(id);
+            }
+        }
+    }
+    bad.into_iter().collect()
 }
 
 pub(crate) fn fold_outputs(
     vectors: &[&[f64]],
     transformation: &str,
     chain_top: Option<usize>,
+) -> Option<Vec<f64>> {
+    fold_outputs_over(vectors, transformation, chain_top, &[])
+}
+
+/// `fold_outputs` reading each contributed cell as a member of the machine's
+/// output alphabet (ascending, 0 first); an empty alphabet reads integers.
+pub(crate) fn fold_outputs_over(
+    vectors: &[&[f64]],
+    transformation: &str,
+    chain_top: Option<usize>,
+    alphabet: &[f64],
 ) -> Option<Vec<f64>> {
     if vectors.is_empty() {
         return None;
@@ -1093,7 +1204,10 @@ pub(crate) fn fold_outputs(
             .collect();
         let asserted = raw.iter().filter(|cell| **cell != 0.0).count();
         // The chain folds read each cell as a chain member, C++ `mv_value`.
-        let mut cells: Vec<f64> = raw.iter().map(|cell| chain_member(*cell)).collect();
+        let mut cells: Vec<f64> = raw
+            .iter()
+            .map(|cell| chain_member(*cell, alphabet))
+            .collect();
         if transformation == "join"
             && let Some(top) = chain_top
         {
@@ -1264,6 +1378,7 @@ impl Engine {
                 value: 1.0,
                 comparator: String::new(),
                 threshold: Some(0.5),
+                dont_care: false,
             }],
             outputs: vec![Output {
                 id: "mutation-notify-not-a".to_owned(),
@@ -1354,7 +1469,7 @@ impl Engine {
             match self.load_machine(definition) {
                 Ok(_) => {}
                 // Not interned, logged with the reason; the rest of the corpus loads.
-                Err(error) if error.is_not_disjoint() => {
+                Err(error) if error.is_interning_refusal() => {
                     eprintln!("Refused {}: {}", path.display(), error.message);
                     continue;
                 }
@@ -2398,7 +2513,7 @@ impl Engine {
 type SharedEngine = Arc<RwLock<Engine>>;
 
 fn error_response(error: EngineError) -> (StatusCode, Json<Value>) {
-    if error.is_not_disjoint()
+    if error.is_interning_refusal()
         && let Ok(body) = serde_json::from_str::<Value>(&error.message)
     {
         return (error.status, Json(body));
@@ -5697,6 +5812,7 @@ mod tests {
                 value,
                 comparator: comparator.to_owned(),
                 threshold,
+                dont_care: false,
             }],
             outputs: Vec::new(),
             next_ids: Vec::new(),
@@ -7214,5 +7330,106 @@ mod tests {
         );
         let (_, deleted) = send(&app, "DELETE", "/api/vectors/w", None).await;
         assert_eq!(deleted, json!({ "success": true, "id": "w" }));
+    }
+}
+
+#[cfg(test)]
+mod dont_care_tests {
+    use super::*;
+
+    fn parse(doc: Value) -> Result<Machine, EngineError> {
+        Machine::from_json(doc)
+    }
+
+    // The RS flip-flop SET event with R as a don't care, under equals so that
+    // -1 read as a letter would never match.
+    fn dont_care_set() -> Value {
+        json!({"id": "dc", "name": "DC", "matchAlgorithm": "equals",
+            "perceptualMapping": {"input": {"offset": 0, "length": 2}, "output": {"offset": 2, "length": 2}},
+            "sequences": [{"id": "set", "events": [
+                {"id": "e", "isInitial": true, "elements": [{"value": 1}, {"value": -1}],
+                 "outputEvents": [{"id": "o", "vector": [1, 0]}]}]}]})
+    }
+
+    #[test]
+    fn dont_care_matches_any_value() {
+        let machine = parse(dont_care_set()).unwrap();
+        let event = &machine.sequences["set"].events["e"];
+        assert!(event.elements[1].dont_care && !event.elements[0].dont_care);
+        for overriding in [
+            None,
+            Some("equals"),
+            Some("gte"),
+            Some("threshold"),
+            Some("pattern"),
+        ] {
+            for input in [[1.0, 0.0], [1.0, 1.0], [1.0, 0.5], [1.0, 7.0]] {
+                assert!(
+                    event.matches(&input, &machine.match_algorithm, overriding),
+                    "{overriding:?} {input:?}"
+                );
+            }
+            assert!(!event.matches(&[0.0, 1.0], &machine.match_algorithm, overriding));
+        }
+    }
+
+    #[test]
+    fn dont_care_misuse_is_refused() {
+        for (element, output) in [
+            (json!({"value": -1, "threshold": 0.5}), json!([1])),
+            (json!({"value": -1, "comparatorType": "equals"}), json!([1])),
+            (json!({"value": 1}), json!([1, -1])),
+        ] {
+            let error = parse(json!({"id": "bad", "name": "Bad", "sequences": [{"id": "s", "events": [
+                {"id": "e", "isInitial": true, "elements": [element], "outputEvents": [{"id": "o", "vector": output}]}]}]}))
+            .err()
+            .unwrap();
+            assert!(error.is_interning_refusal());
+            assert_eq!(
+                serde_json::from_str::<Value>(&error.message).unwrap(),
+                json!({"error": "don't-care symbol misused", "machine": "Bad", "events": ["e"]})
+            );
+        }
+        assert!(
+            parse(
+                json!({"id": "ok", "name": "Ok", "sequences": [{"id": "s", "events": [
+            {"id": "e", "isInitial": true, "elements": [{"value": -1.0, "metadata": {}}]}]}]})
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn fold_over_output_alphabet() {
+        let ifrs = [0.0, 0.5, 1.0];
+        assert_eq!(
+            fold_outputs_over(&[&[0.5, 0.0, 0.0, 0.0]], "join", None, &ifrs).unwrap(),
+            vec![0.5, 0.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            fold_outputs_over(
+                &[&[0.5, 0.0, 0.0, 0.0], &[0.0, 1.0, 0.0, 0.0]],
+                "join",
+                None,
+                &ifrs
+            )
+            .unwrap(),
+            vec![0.5, 1.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            fold_outputs_over(
+                &[&[1.0, 0.0, 2.9999999996, -1.0], &[1.0, 1.0, 1.0]],
+                "join",
+                None,
+                &[0.0, 1.0, 2.0, 3.0]
+            )
+            .unwrap(),
+            vec![1.0, 1.0, 3.0, 0.0]
+        );
+        assert_eq!(chain_member(0.75, &ifrs), 1.0);
+        assert_eq!(
+            parse(dont_care_set()).unwrap().output_alphabet,
+            vec![0.0, 1.0]
+        );
     }
 }
