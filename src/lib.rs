@@ -1223,8 +1223,9 @@ fn binary_cell(x: f64) -> f64 {
     }
 }
 
-/// The don't-care symbol. A binary-read NaN contribution reads it and abstains;
-/// a cell every contribution abstains from folds to it.
+/// The don't-care symbol. A binary-read NaN contribution reads it and abstains.
+/// It is a reading, never a value: -1 is in no output alphabet, so a cell every
+/// contribution abstains from presents 0, the value of a cell nothing asserts.
 const DONT_CARE: f64 = -1.0;
 
 /// The load's comparator warnings for a machine object (SURFACE_SPEC 1.6.0,
@@ -1312,7 +1313,7 @@ pub(crate) fn fold_outputs_read(
             .filter(|cell| !(binary && *cell == DONT_CARE))
             .collect();
         if raw.is_empty() {
-            result.push(DONT_CARE);
+            result.push(0.0);
             continue;
         }
         let asserted = raw.iter().filter(|cell| **cell != 0.0).count();
@@ -7572,10 +7573,10 @@ mod dont_care_tests {
         );
         assert_eq!(read(&[&[0.5, 0.4], &[1.0, 1.0]], "and"), vec![1.0, 0.0]);
         // NaN reads -1, the don't-care, and abstains (owner, 2026-12-14).
-        assert_eq!(read(&[&[f64::NAN, 2.0]], "join"), vec![-1.0, 1.0]);
+        assert_eq!(read(&[&[f64::NAN, 2.0]], "join"), vec![0.0, 1.0]);
         assert_eq!(read(&[&[f64::NAN], &[1.0]], "and"), vec![1.0]);
         assert_eq!(read(&[&[f64::NAN], &[0.0]], "or"), vec![0.0]);
-        assert_eq!(read(&[&[f64::NAN], &[f64::NAN]], "nor"), vec![-1.0]);
+        assert_eq!(read(&[&[f64::NAN], &[f64::NAN]], "nor"), vec![0.0]);
         assert_eq!(
             fold_outputs_read(&[&[2.0, 0.0]], "join", None, &[0.0, 2.0], true).unwrap(),
             vec![1.0, 0.0]
