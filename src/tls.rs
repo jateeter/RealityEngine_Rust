@@ -13,7 +13,10 @@
 //!
 //! The crypto provider is rustls' `aws_lc_rs` (migrated from `ring` in #109),
 //! advertising the full profile: `X25519MLKEM768` preferred with `X25519` and
-//! `secp384r1` fallbacks (#110).
+//! `secp384r1` fallbacks (#110). The signature schemes it offers, in its
+//! CertificateRequest and its ClientHello, are the profile's list
+//! ([`PROFILE_SIGNATURE_SCHEMES`]), not rustls' default, which also offers
+//! ML-DSA and orders the schemes differently.
 
 use axum::Router;
 use axum::body::Body;
@@ -83,10 +86,68 @@ pub fn lane_on() -> bool {
     env("RE_TLS_CA").is_some()
 }
 
+/// The TLS 1.3 signature schemes every RealityEngine endpoint offers, in
+/// preference order, by IANA name: the localAssetStorageStack lifecycle library
+/// entry `transport-profile/signature-algorithms` (its `iana` list), which
+/// RealityEngine_CI `config/transport-profile.json` pins by hash and
+/// `scripts/check-transport-signatures.py` holds this constant to.
+pub const PROFILE_SIGNATURE_SCHEMES: &str = "ecdsa_secp256r1_sha256:ecdsa_secp384r1_sha384:ecdsa_secp521r1_sha512:ed25519:rsa_pss_rsae_sha256:rsa_pss_rsae_sha384:rsa_pss_rsae_sha512:rsa_pkcs1_sha256:rsa_pkcs1_sha384:rsa_pkcs1_sha512";
+
+fn scheme(iana: &str) -> rustls::SignatureScheme {
+    use rustls::SignatureScheme as S;
+    match iana {
+        "ecdsa_secp256r1_sha256" => S::ECDSA_NISTP256_SHA256,
+        "ecdsa_secp384r1_sha384" => S::ECDSA_NISTP384_SHA384,
+        "ecdsa_secp521r1_sha512" => S::ECDSA_NISTP521_SHA512,
+        "ed25519" => S::ED25519,
+        "rsa_pss_rsae_sha256" => S::RSA_PSS_SHA256,
+        "rsa_pss_rsae_sha384" => S::RSA_PSS_SHA384,
+        "rsa_pss_rsae_sha512" => S::RSA_PSS_SHA512,
+        "rsa_pkcs1_sha256" => S::RSA_PKCS1_SHA256,
+        "rsa_pkcs1_sha384" => S::RSA_PKCS1_SHA384,
+        "rsa_pkcs1_sha512" => S::RSA_PKCS1_SHA512,
+        other => panic!("TLS: {other} is not a scheme of the transport profile"),
+    }
+}
+
+/// The provider's verification algorithms with the handshake mapping cut to
+/// [`PROFILE_SIGNATURE_SCHEMES`], in its order. The mapping is what rustls
+/// offers the peer; `all`, used for certificate chains, is unchanged.
+fn profile_signature_algorithms(
+    base: rustls::crypto::WebPkiSupportedAlgorithms,
+) -> rustls::crypto::WebPkiSupportedAlgorithms {
+    type Mapping = [(
+        rustls::SignatureScheme,
+        &'static [&'static dyn rustls::pki_types::SignatureVerificationAlgorithm],
+    )];
+    static MAPPING: std::sync::OnceLock<&'static Mapping> = std::sync::OnceLock::new();
+    let mapping = MAPPING.get_or_init(|| {
+        let cut: Vec<_> = PROFILE_SIGNATURE_SCHEMES
+            .split(':')
+            .map(|name| {
+                let wanted = scheme(name);
+                *base
+                    .mapping
+                    .iter()
+                    .find(|(s, _)| *s == wanted)
+                    .unwrap_or_else(|| panic!("TLS: the provider cannot verify {name}"))
+            })
+            .collect();
+        Box::leak(cut.into_boxed_slice())
+    });
+    rustls::crypto::WebPkiSupportedAlgorithms {
+        all: base.all,
+        mapping,
+    }
+}
+
 /// `aws_lc_rs` held to the profile: TLS 1.3 suites AES-256-GCM and ChaCha20,
-/// groups X25519MLKEM768 (preferred), X25519, and secp384r1 in profile order.
+/// groups X25519MLKEM768 (preferred), X25519, and secp384r1 in profile order,
+/// and the profile's signature schemes.
 pub fn provider() -> Arc<CryptoProvider> {
     let base = aws_lc_rs::default_provider();
+    let signature_verification_algorithms =
+        profile_signature_algorithms(base.signature_verification_algorithms);
     let suites = base
         .cipher_suites
         .iter()
@@ -111,6 +172,7 @@ pub fn provider() -> Arc<CryptoProvider> {
     Arc::new(CryptoProvider {
         cipher_suites: suites,
         kx_groups: groups,
+        signature_verification_algorithms,
         ..base
     })
 }
@@ -744,6 +806,18 @@ mod tests {
             .await
             .contains("200"),
             "a presented untrusted certificate"
+        );
+
+        // The profile's signature schemes, in order, are what rustls offers.
+        let schemes: Vec<_> = provider()
+            .signature_verification_algorithms
+            .supported_schemes();
+        let wanted: Vec<_> = PROFILE_SIGNATURE_SCHEMES.split(':').map(scheme).collect();
+        assert_eq!(schemes, wanted);
+        assert_eq!(
+            schemes.len(),
+            10,
+            "ten schemes, 20 bytes: under LibreSSL's 64"
         );
 
         // Profile key-exchange order and live X25519MLKEM768 negotiation (#110).
