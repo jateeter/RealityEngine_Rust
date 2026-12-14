@@ -126,8 +126,8 @@ impl Machine {
         metadata
     }
 
-    /// `{input, output}` with `bitsPerElement` and `outputAlphabetTop` only
-    /// when declared and valid; `null` with no mapping.
+    /// `{input, output}` with `bitsPerElement`, `outputAlphabetTop` and
+    /// `outputCellRead` only when declared and valid; `null` with no mapping.
     fn mapping(&self) -> Value {
         let Some(mapping) = self.raw.get("perceptualMapping").filter(|m| m.is_object()) else {
             return Value::Null;
@@ -146,6 +146,13 @@ impl Machine {
         }
         if let Some(top) = self.output_alphabet_top.filter(|top| *top >= 1) {
             out["outputAlphabetTop"] = json!(top);
+        }
+        if mapping.get("outputCellRead").is_some() {
+            out["outputCellRead"] = json!(if self.binary_read {
+                "binary"
+            } else {
+                "alphabet"
+            });
         }
         out
     }

@@ -182,6 +182,10 @@ struct Machine {
     /// docs/FOLD_PLACEMENT.md, "A chain fold reads each contribution as a
     /// member of the machine's output alphabet").
     output_alphabet: Vec<f64>,
+    /// `perceptualMapping.outputCellRead` is `binary`: every contribution reads
+    /// 0 when below 0.5, else 1, before any fold (RealityEngine_CI
+    /// docs/FOLD_PLACEMENT.md, "How a contribution is read").
+    binary_read: bool,
     raw: Value,
     /// The machine object as its corpus file or request body declared it,
     /// without what ingestion assigns (no `id`): the corpus fingerprint's input
@@ -557,6 +561,16 @@ impl Machine {
 
         let mapping = machine.get("perceptualMapping").unwrap_or(&Value::Null);
         let input_region = mapping.get("input").unwrap_or(&Value::Null);
+        let binary_read = match mapping.get("outputCellRead") {
+            None => false,
+            Some(Value::String(read)) if read == "alphabet" => false,
+            Some(Value::String(read)) if read == "binary" => true,
+            Some(other) => {
+                return Err(EngineError::bad_request(format!(
+                    "{name}: outputCellRead {other} is not alphabet or binary"
+                )));
+            }
+        };
         // mutation-bus interconnections (SURFACE_SPEC "Re-deployment", #972).
         let mut buses: BTreeMap<String, BusRegions> = BTreeMap::new();
         let mut notification_bus = String::new();
@@ -749,6 +763,9 @@ impl Machine {
         }
         let input_length = integer(input_region.get("length"), first_event_width);
         let output_alphabet = output_alphabet(&sequences);
+        for warning in comparator_warnings(&name, machine) {
+            eprintln!("{warning}");
+        }
         Ok(Self {
             id,
             name,
@@ -763,6 +780,7 @@ impl Machine {
                 .and_then(Value::as_u64)
                 .and_then(|top| usize::try_from(top).ok()),
             output_alphabet,
+            binary_read,
             raw: machine_value.clone(),
             declared: {
                 let mut d = machine_value.clone();
@@ -966,11 +984,12 @@ impl Machine {
                 .iter()
                 .map(|(_, output, _)| output.vector.as_slice())
                 .collect::<Vec<_>>();
-            fold_outputs_over(
+            fold_outputs_read(
                 &vectors,
                 &self.output_merge,
                 self.output_alphabet_top,
                 &self.output_alphabet,
+                self.binary_read,
             )
         } else {
             None
@@ -1188,6 +1207,83 @@ pub(crate) fn fold_outputs_over(
     chain_top: Option<usize>,
     alphabet: &[f64],
 ) -> Option<Vec<f64>> {
+    fold_outputs_read(vectors, transformation, chain_top, alphabet, false)
+}
+
+/// The binary read: 0 when `x < 0.5`, else 1. The comparison is strict, so
+/// 0.5 reads 1; NaN reads 0 (RealityEngine_CI docs/FOLD_PLACEMENT.md).
+fn binary_cell(x: f64) -> f64 {
+    if x >= 0.5 { 1.0 } else { 0.0 }
+}
+
+/// The load's comparator warnings for a machine object (SURFACE_SPEC 1.6.0,
+/// "The comparator names, and what a load does with any other"): one line per
+/// distinct (field, name) that is not one of the four implemented
+/// comparators, `matchAlgorithm` first, then `comparatorType` names sorted.
+pub(crate) fn comparator_warnings(
+    machine_name: &str,
+    machine: &serde_json::Map<String, Value>,
+) -> Vec<String> {
+    fn reason(name: &str) -> Option<&'static str> {
+        match name.to_lowercase().as_str() {
+            "gte" | "equals" | "threshold" | "pattern" => None,
+            "custom" => Some("is not implemented; matched as equals"),
+            _ => Some("is unknown; matched as gte"),
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(name) = machine.get("matchAlgorithm").and_then(Value::as_str)
+        && let Some(r) = reason(name)
+    {
+        out.push(format!(
+            "comparator warning: machine {machine_name}: matchAlgorithm {name:?} {r}"
+        ));
+    }
+    let mut names = std::collections::BTreeSet::new();
+    for sequence in machine
+        .get("sequences")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        for event in sequence
+            .get("events")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            for element in event
+                .get("elements")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(name) = element.get("comparatorType").and_then(Value::as_str)
+                    && reason(name).is_some()
+                {
+                    names.insert(name.to_owned());
+                }
+            }
+        }
+    }
+    for name in names {
+        let r = reason(&name).unwrap_or_default();
+        out.push(format!(
+            "comparator warning: machine {machine_name}: comparatorType {name:?} {r}"
+        ));
+    }
+    out
+}
+
+/// `fold_outputs_over` with the machine's declared read: `binary` reads every
+/// contribution as 0 or 1 before any fold, Boolean gates included.
+pub(crate) fn fold_outputs_read(
+    vectors: &[&[f64]],
+    transformation: &str,
+    chain_top: Option<usize>,
+    alphabet: &[f64],
+    binary: bool,
+) -> Option<Vec<f64>> {
     if vectors.is_empty() {
         return None;
     }
@@ -1201,12 +1297,20 @@ pub(crate) fn fold_outputs_over(
         let raw: Vec<f64> = vectors
             .iter()
             .map(|vector| vector.get(index).copied().unwrap_or(0.0))
+            .map(|cell| if binary { binary_cell(cell) } else { cell })
             .collect();
         let asserted = raw.iter().filter(|cell| **cell != 0.0).count();
-        // The chain folds read each cell as a chain member, C++ `mv_value`.
+        // The chain folds read each cell as a chain member, C++ `mv_value`;
+        // under the binary read the cell is already 0 or 1.
         let mut cells: Vec<f64> = raw
             .iter()
-            .map(|cell| chain_member(*cell, alphabet))
+            .map(|cell| {
+                if binary {
+                    *cell
+                } else {
+                    chain_member(*cell, alphabet)
+                }
+            })
             .collect();
         if transformation == "join"
             && let Some(top) = chain_top
@@ -7430,6 +7534,78 @@ mod dont_care_tests {
         assert_eq!(
             parse(dont_care_set()).unwrap().output_alphabet,
             vec![0.0, 1.0]
+        );
+    }
+
+    // RealityEngine_CI docs/FOLD_PLACEMENT.md "How a contribution is read".
+    #[test]
+    fn fold_binary_read() {
+        let ifrs = [0.0, 0.5, 1.0];
+        let read = |v: &[&[f64]], t: &str| fold_outputs_read(v, t, None, &ifrs, true).unwrap();
+        assert_eq!(
+            read(&[&[0.5, 0.49999, 0.0, 1.0]], "join"),
+            vec![1.0, 0.0, 0.0, 1.0]
+        );
+        assert_eq!(
+            read(&[&[0.5, 0.0, 0.0, 0.0], &[0.0, 1.0, 0.0, 0.0]], "join"),
+            vec![1.0, 1.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            read(&[&[0.3, 0.5, 0.0, 0.0]], "or"),
+            vec![0.0, 1.0, 0.0, 0.0]
+        );
+        assert_eq!(read(&[&[0.5, 0.4], &[1.0, 1.0]], "and"), vec![1.0, 0.0]);
+        assert_eq!(read(&[&[f64::NAN, 2.0]], "join"), vec![0.0, 1.0]);
+        assert_eq!(
+            fold_outputs_read(&[&[2.0, 0.0]], "join", None, &[0.0, 2.0], true).unwrap(),
+            vec![1.0, 0.0]
+        );
+        assert_eq!(
+            fold_outputs_read(&[&[0.5, 0.0, 0.0, 0.0]], "join", None, &ifrs, false).unwrap(),
+            vec![0.5, 0.0, 0.0, 0.0]
+        );
+    }
+
+    fn cell_read(read: Option<Value>) -> Value {
+        let mut mapping =
+            json!({"input": {"offset": 0, "length": 1}, "output": {"offset": 1, "length": 1}});
+        if let Some(r) = read {
+            mapping["outputCellRead"] = r;
+        }
+        json!({"id": "r", "name": "R", "perceptualMapping": mapping, "sequences": [{"id": "s", "events": [
+            {"id": "e", "isInitial": true, "elements": [{"value": 1}], "outputEvents": [{"vector": [0.5]}]}]}]})
+    }
+
+    #[test]
+    fn output_cell_read_declaration() {
+        assert!(!parse(cell_read(None)).unwrap().binary_read);
+        assert!(
+            !parse(cell_read(Some(json!("alphabet"))))
+                .unwrap()
+                .binary_read
+        );
+        assert!(parse(cell_read(Some(json!("binary")))).unwrap().binary_read);
+        for bad in [json!("Binary"), json!("round"), json!(1), Value::Null] {
+            assert!(
+                parse(cell_read(Some(bad.clone()))).is_err(),
+                "{bad} accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn comparator_warning_lines() {
+        let doc = json!({"name": "W", "matchAlgorithm": "Custom", "sequences": [{"id": "s", "events": [
+            {"id": "a", "isInitial": true, "elements": [
+                {"value": 1, "comparatorType": "exact"}, {"value": 1, "comparatorType": "fuzzy"},
+                {"value": 1, "comparatorType": "exact"}, {"value": 1, "comparatorType": "EQUALS"}]}]}]});
+        assert_eq!(
+            comparator_warnings("W", doc.as_object().unwrap()),
+            vec![
+                "comparator warning: machine W: matchAlgorithm \"Custom\" is not implemented; matched as equals",
+                "comparator warning: machine W: comparatorType \"exact\" is unknown; matched as gte",
+                "comparator warning: machine W: comparatorType \"fuzzy\" is unknown; matched as gte",
+            ]
         );
     }
 }
