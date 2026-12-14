@@ -1211,10 +1211,21 @@ pub(crate) fn fold_outputs_over(
 }
 
 /// The binary read: 0 when `x < 0.5`, else 1. The comparison is strict, so
-/// 0.5 reads 1; NaN reads 0 (RealityEngine_CI docs/FOLD_PLACEMENT.md).
+/// 0.5 reads 1; NaN reads the don't-care -1, which abstains from the fold
+/// (owner, 2026-12-14; RealityEngine_CI docs/FOLD_PLACEMENT.md).
 fn binary_cell(x: f64) -> f64 {
-    if x >= 0.5 { 1.0 } else { 0.0 }
+    if x.is_nan() {
+        DONT_CARE
+    } else if x >= 0.5 {
+        1.0
+    } else {
+        0.0
+    }
 }
+
+/// The don't-care symbol. A binary-read NaN contribution reads it and abstains;
+/// a cell every contribution abstains from folds to it.
+const DONT_CARE: f64 = -1.0;
 
 /// The load's comparator warnings for a machine object (SURFACE_SPEC 1.6.0,
 /// "The comparator names, and what a load does with any other"): one line per
@@ -1298,7 +1309,12 @@ pub(crate) fn fold_outputs_read(
             .iter()
             .map(|vector| vector.get(index).copied().unwrap_or(0.0))
             .map(|cell| if binary { binary_cell(cell) } else { cell })
+            .filter(|cell| !(binary && *cell == DONT_CARE))
             .collect();
+        if raw.is_empty() {
+            result.push(DONT_CARE);
+            continue;
+        }
         let asserted = raw.iter().filter(|cell| **cell != 0.0).count();
         // The chain folds read each cell as a chain member, C++ `mv_value`;
         // under the binary read the cell is already 0 or 1.
@@ -7555,7 +7571,11 @@ mod dont_care_tests {
             vec![0.0, 1.0, 0.0, 0.0]
         );
         assert_eq!(read(&[&[0.5, 0.4], &[1.0, 1.0]], "and"), vec![1.0, 0.0]);
-        assert_eq!(read(&[&[f64::NAN, 2.0]], "join"), vec![0.0, 1.0]);
+        // NaN reads -1, the don't-care, and abstains (owner, 2026-12-14).
+        assert_eq!(read(&[&[f64::NAN, 2.0]], "join"), vec![-1.0, 1.0]);
+        assert_eq!(read(&[&[f64::NAN], &[1.0]], "and"), vec![1.0]);
+        assert_eq!(read(&[&[f64::NAN], &[0.0]], "or"), vec![0.0]);
+        assert_eq!(read(&[&[f64::NAN], &[f64::NAN]], "nor"), vec![-1.0]);
         assert_eq!(
             fold_outputs_read(&[&[2.0, 0.0]], "join", None, &[0.0, 2.0], true).unwrap(),
             vec![1.0, 0.0]
