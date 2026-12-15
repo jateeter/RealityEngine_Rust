@@ -177,6 +177,8 @@ pub(crate) struct StepState {
     /// Each pushed step, as `POST /api/perceive` answered it, for
     /// `GET /api/engine/stream`.
     pub(crate) stream: tokio::sync::broadcast::Sender<String>,
+    /// Domain fail-safe vector (`s_safe`, GOV-R25).
+    pub(crate) failsafe: crate::failsafe::FailSafeState,
 }
 
 impl Default for StepState {
@@ -194,6 +196,7 @@ impl Default for StepState {
             last_arbitration: Vec::new(),
             retained: BTreeMap::new(),
             stream: tokio::sync::broadcast::channel(64).0,
+            failsafe: crate::failsafe::FailSafeState::default(),
         }
     }
 }
@@ -201,6 +204,10 @@ impl Default for StepState {
 impl StepState {
     pub(crate) fn completed(&self) -> i64 {
         *self.completed.borrow()
+    }
+
+    pub(crate) fn next_step_number(&self) -> u64 {
+        self.next_step
     }
 
     /// Step numbers restart, so the completion point does too; the space and
@@ -216,6 +223,7 @@ impl StepState {
         self.last_arbitration.clear();
         self.retained.clear();
         self.latched.clear();
+        self.failsafe.reset_active();
         self.completed.send_replace(-1);
     }
 
@@ -765,6 +773,7 @@ impl Engine {
             .max(self.required_dimension())
             .max(bits.unwrap_or(0))
             .max(self.steps.space.len())
+            .max(self.steps.failsafe.max_cell())
     }
 
     /// Every meta-machine's `metadata.compose.subscriptions`, keyed by the
@@ -1130,7 +1139,7 @@ impl Engine {
 
         // Gather, resolve, commit (ARBITER_CONTRACT.md 2). A cell with one
         // contestant is stored as written; it emits no arbitration record.
-        let space = &mut self.steps.space;
+        let (space, failsafe) = (&mut self.steps.space, &mut self.steps.failsafe);
         let mut fan_in = vec![0u32; space.len()];
         for merge in &merges {
             for i in 0..merge.length.min(merge.values.len()) {
@@ -1179,6 +1188,7 @@ impl Engine {
             }
         }
         osre_cells.sort_by_key(|(cell, _)| *cell);
+        let osre_cells = failsafe.apply_on_commit(step_number, space, osre_cells);
         let osre = TrajectoryEntry {
             step_number,
             length: space.len(),
