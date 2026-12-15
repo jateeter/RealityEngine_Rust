@@ -21,6 +21,7 @@ use std::{
 mod arbitration;
 mod auxiliary;
 mod clones;
+mod failsafe;
 pub mod instance_clock;
 mod kline;
 mod machine_routes;
@@ -3259,6 +3260,18 @@ pub fn app(engine: Engine) -> Router {
             get(simulation::history),
         )
         .route("/api/engine/reset", post(reset))
+        .route(
+            "/api/engine/failsafe",
+            get(failsafe::get_failsafe).put(failsafe::put_failsafe),
+        )
+        .route(
+            "/api/engine/failsafe/activate",
+            post(failsafe::activate_failsafe),
+        )
+        .route(
+            "/api/engine/failsafe/release",
+            post(failsafe::release_failsafe),
+        )
         .route("/api/audit/semantics", get(semantic_audit::audit_semantics))
         .route("/api/runtime/metrics", get(runtime::metrics))
         .route("/api/runtime/vector-space", get(runtime::vector_space))
