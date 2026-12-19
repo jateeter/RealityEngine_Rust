@@ -19,8 +19,10 @@ and a Rust disagreement is a disagreement, not a follower verdict.
   behaviour is the reference.
 - Read and write only canonical Reality Event keys (`events`, `outputEvents`,
   `nextEventIds`, `inputEvent`, `eventDimension`).
-- Never edit `conformance/corpus/` or `conformance/surface/spec-routes.json` by
-  hand; re-vendor with `scripts/refresh-corpus.sh` / `scripts/refresh-surface.sh`.
+- Never edit `conformance/surface/spec-routes.json` by hand; re-vendor with
+  `scripts/refresh-surface.sh`. The regression corpus is never vendored: R1
+  resolves it at run time via `RealityEngine_CI/config/STANDALONE_CORPUS_CONTRACT.md`
+  (explicit env → sibling checkouts → upstream `main`).
 - When a route's status changes, re-record `conformance/surface-status.json`
   (`SURFACE_RECORD=1 cargo test --test surface`); when R1 failures close,
   delete their `known-failures.json` entries.

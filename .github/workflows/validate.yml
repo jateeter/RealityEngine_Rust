@@ -1,13 +1,15 @@
-# RealityEngine_Rust validation: tiers R0 and R1, self-contained.
+# RealityEngine_Rust validation: tiers R0 and R1.
 #
-# The protocol is RealityEngine_CI/docs/RUST_VALIDATION_WORKFLOW.md, and the
-# exception that allows a lane of this shape is in
+# The protocol is RealityEngine_CI/docs/RUST_VALIDATION_WORKFLOW.md and
+# RealityEngine_CI/config/STANDALONE_CORPUS_CONTRACT.md, and the exception
+# that allows a lane of this shape is in
 # RealityEngine_CI/docs/ENGINEERING_CONTRACT.md ("RealityEngine_Rust validates
-# itself"). Both tiers run from this checkout alone: no sibling repositories,
-# no universe. R1 replays the vendored regression corpus (conformance/corpus/,
-# pinned by conformance/corpus.lock.json) through the HTTP router against what
-# the corpus declares, and probes every SURFACE_SPEC.md route (vendored in
-# conformance/surface/) for its implementation status.
+# itself"). R1 resolves the current regression corpus at run time from
+# RealityEngine_CI and RealityEngine_Machines default branches (no stored
+# snapshot, owner decision 2026-12-09 / RealityEngine_Rust#116), replays it
+# through the HTTP router against what the corpus declares, and probes every
+# SURFACE_SPEC.md route (vendored in conformance/surface/) for its
+# implementation status.
 #
 # WHAT THIS DOES NOT COVER
 #   R2  agreement with the three reference engines, beside a live universe
