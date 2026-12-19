@@ -32,10 +32,8 @@ This repo is the Rust Reality Engine. It is a **voter** since 2026-12-09 (owner,
 - `tests/surface.rs`: tier R1, every SURFACE_SPEC route probed for its implementation status.
 - `conformance/SURFACE_STATUS.md`: **the readable answer to "which documented APIs exist"**, generated from `conformance/surface-status.json`, which records each route's status and tracking issue.
 - `conformance/surface/spec-routes.json`: the spec's route tables, vendored by `scripts/refresh-surface.sh`. Generated; never edit by hand.
-- `conformance/corpus/`: the vendored regression corpus R1 replays. **Generated; never edit by hand.**
-- `conformance/corpus.lock.json`: its provenance (Machines commit, manifest digest, one sha256 per file).
-- `conformance/known-failures.json`: the R1 ratchet; every entry is a failure with an issue.
-- `scripts/validate.sh`: runs the tiers. `scripts/refresh-corpus.sh`: re-vendors or checks the corpus.
+- `conformance/known-failures.json`: the R1 ratchet; every entry is a failure with an issue. The regression corpus itself is never vendored (`RealityEngine_Rust#116`); `tests/conformance.rs` resolves it at run time via `RealityEngine_CI/config/STANDALONE_CORPUS_CONTRACT.md`.
+- `scripts/validate.sh`: runs the tiers.
 
 ## Validation — this repo validates itself
 
@@ -49,11 +47,10 @@ either here.
 ```bash
 scripts/validate.sh          # fast: R0 + R1, what every PR runs
 scripts/validate.sh r0       # fmt, clippy -D warnings, unit tests, release build
-scripts/validate.sh r1       # corpus snapshot check + corpus replay
+scripts/validate.sh r1       # regression corpus replay (resolved by shared contract) + surface probe
 RE_REFERENCE_URL=http://127.0.0.1:5301 scripts/validate.sh r2
                              # live: this build vs a running reference RE on the same corpus
-                             # (RE_DIFF_CORPUS, default conformance/corpus); local only
-scripts/refresh-corpus.sh    # re-vendor from a clean RealityEngine_Machines
+                             # (RE_DIFF_CORPUS, default ../RealityEngine_Machines/machines); local only
 scripts/refresh-surface.sh   # re-vendor SURFACE_SPEC.md's route tables
 ```
 

@@ -5,16 +5,20 @@
 # runs its tiers; it does not restate what each one proves.
 #
 #   R0  static       fmt, clippy -D warnings, unit tests, release build
-#   R1  conformance  the vendored regression corpus replayed through the HTTP
-#                    router against what the corpus declares (tests/conformance.rs),
-#                    and every SURFACE_SPEC route probed for its implementation
-#                    status (tests/surface.rs)
+#   R1  conformance  the current regression corpus (resolved via the shared
+#                    4-step contract in RealityEngine_CI
+#                    config/STANDALONE_CORPUS_CONTRACT.md: explicit env ->
+#                    sibling checkouts -> runtime upstream fetch -> fail)
+#                    replayed through the HTTP router against what the corpus
+#                    declares (tests/conformance.rs), and every SURFACE_SPEC
+#                    route probed for its implementation status (tests/surface.rs)
 #   R2  follower     against live reference engines. With RE_REFERENCE_URL set,
 #                    this checkout's release build is started on the corpus in
-#                    RE_DIFF_CORPUS (default conformance/corpus) and compared with
-#                    that reference by scripts/differential.py; the reference must
-#                    be running on the same corpus. Without it, R2 delegates to
-#                    RealityEngine_CI/scripts/rust-conformance.sh (CI#607).
+#                    RE_DIFF_CORPUS (default ../RealityEngine_Machines/machines)
+#                    and compared with that reference by scripts/differential.py;
+#                    the reference must be running on the same corpus. Without it,
+#                    R2 delegates to RealityEngine_CI/scripts/rust-conformance.sh
+#                    (CI#607).
 #
 # R3, the full regression-test.sh with Rust as a follower, is run from
 # RealityEngine_CI, never from here.
@@ -66,29 +70,6 @@ tier_r0() {
   cargo build --locked --release || return 1
 }
 
-verify_corpus_lock() {
-  python3 -I - "$repo_root/conformance" <<'PY'
-import hashlib, json, pathlib, sys
-base = pathlib.Path(sys.argv[1])
-lock = json.loads((base / "corpus.lock.json").read_text())
-locked = {f["relFile"]: f["sha256"] for f in lock["files"]}
-present = {p.relative_to(base / "corpus").as_posix()
-           for p in (base / "corpus").rglob("*.json")}
-problems = [f"unlocked file {p}" for p in sorted(present - set(locked))]
-problems += [f"missing file {p}" for p in sorted(set(locked) - present)]
-for rel, digest in sorted(locked.items()):
-    if rel in present and hashlib.sha256((base / "corpus" / rel).read_bytes()).hexdigest() != digest:
-        problems.append(f"edited by hand {rel}")
-if problems:
-    print("corpus snapshot does not match corpus.lock.json:")
-    print("\n".join("  " + p for p in problems))
-    print("re-vendor with scripts/refresh-corpus.sh; never edit conformance/corpus/ by hand")
-    sys.exit(1)
-src = lock["source"]
-print(f"corpus snapshot: {len(locked)} machines from {src['repository']}@{src['commit'][:12]}")
-PY
-}
-
 verify_surface_snapshot() {
   python3 -I - "$repo_root/conformance/surface/spec-routes.json" <<'PY'
 import hashlib, json, sys
@@ -105,8 +86,6 @@ PY
 }
 
 tier_r1() {
-  say "R1 conformance: corpus snapshot"
-  verify_corpus_lock || return 1
   say "R1 conformance: corpus replay"
   cargo test --locked --test conformance -- --nocapture || return 1
   say "R1 conformance: surface snapshot"
@@ -116,7 +95,7 @@ tier_r1() {
 }
 
 r2_differential() {
-  local corpus="${RE_DIFF_CORPUS:-$repo_root/conformance/corpus}"
+  local corpus="${RE_DIFF_CORPUS:-${RE_MACHINES_DIR:-$repo_root/../RealityEngine_Machines/machines}}"
   local port pid status=0
   port="$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')" || return 1
   cargo build --locked --release || return 1
@@ -154,7 +133,6 @@ tier_r2() {
     echo "R2 is not a pass; it has not run."
     return 3
   fi
-  bash scripts/refresh-corpus.sh --check || return 1
   bash scripts/refresh-surface.sh --check || return 1
   "$runner" --rust-repo "$repo_root" || return 1
 }
