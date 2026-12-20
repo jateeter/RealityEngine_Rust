@@ -3115,7 +3115,7 @@ async fn reset(
     };
     let clear_audit = query
         .get("clearAudit")
-        .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+        .is_some_and(|value| value.eq_ignore_ascii_case("true") || value == "1")
         || body
             .get("clearAudit")
             .and_then(Value::as_bool)
@@ -6614,7 +6614,13 @@ mod tests {
         .await;
         assert_eq!(body["matchAlgorithm"], "equals");
         let (status, body) = send(&app, "POST", "/api/reset", None).await;
-        assert_eq!((status, body), (StatusCode::OK, json!({ "success": true })));
+        assert_eq!(
+            (status, body),
+            (
+                StatusCode::OK,
+                json!({ "success": true, "auditCleared": false })
+            )
+        );
 
         // Every specified PE route is served now; an integration that is not
         // configured answers its own state (the MQTT bridge, off).

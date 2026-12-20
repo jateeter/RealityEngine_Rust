@@ -77,6 +77,15 @@ impl Default for Dispatch {
     }
 }
 
+impl Dispatch {
+    /// Empty the in-memory dispatch ledger when `POST /api/reset` asks with
+    /// `clearAudit=true` (SURFACE_SPEC.md; RealityEngine_CI#1025).
+    pub(crate) fn clear_ledger(&mut self) {
+        self.records.clear();
+        self.order.clear();
+    }
+}
+
 fn truthy(value: &str) -> bool {
     matches!(value, "1" | "true" | "TRUE" | "yes" | "YES")
 }
@@ -860,5 +869,51 @@ mod tests {
             (&status["replaysCreated"], &status["records"]),
             (&json!(2), &json!(3))
         );
+
+        // Plain reset keeps both the dispatch and localAI ledgers (CI#1025).
+        let (code, _) = send(
+            &app,
+            "POST",
+            "/api/integrations/localai/invoke",
+            Some(json!({ "endpoint": "/v1/models", "method": "GET" })),
+        )
+        .await;
+        assert_eq!(code, StatusCode::FORBIDDEN);
+        let (_, plain) = send(&app, "POST", "/api/reset", Some(json!({}))).await;
+        assert_eq!(plain, json!({ "success": true, "auditCleared": false }));
+        let (_, d_after_plain) = send(&app, "GET", "/api/dispatch/ledger", None).await;
+        let (_, l_after_plain) = send(&app, "GET", "/api/integrations/localai/ledger", None).await;
+        assert_eq!(d_after_plain["records"].as_array().unwrap().len(), 3);
+        assert_eq!(l_after_plain["records"].as_array().unwrap().len(), 1);
+
+        // Query clearAudit=true empties both ledgers.
+        let (_, cleared) = send(&app, "POST", "/api/reset?clearAudit=true", None).await;
+        assert_eq!(cleared, json!({ "success": true, "auditCleared": true }));
+        let (_, d_after_clear) = send(&app, "GET", "/api/dispatch/ledger", None).await;
+        let (_, l_after_clear) = send(&app, "GET", "/api/integrations/localai/ledger", None).await;
+        assert!(d_after_clear["records"].as_array().unwrap().is_empty());
+        assert!(l_after_clear["records"].as_array().unwrap().is_empty());
+
+        // JSON body {"clearAudit": true} clears as well.
+        let _ = send(
+            &app,
+            "POST",
+            "/api/integrations/localai/invoke",
+            Some(json!({ "endpoint": "/v1/models", "method": "GET" })),
+        )
+        .await;
+        let (_, body_cleared) = send(
+            &app,
+            "POST",
+            "/api/reset",
+            Some(json!({ "clearAudit": true })),
+        )
+        .await;
+        assert_eq!(
+            body_cleared,
+            json!({ "success": true, "auditCleared": true })
+        );
+        let (_, l_after_body) = send(&app, "GET", "/api/integrations/localai/ledger", None).await;
+        assert!(l_after_body["records"].as_array().unwrap().is_empty());
     }
 }
