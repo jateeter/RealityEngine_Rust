@@ -1779,7 +1779,9 @@ impl Tracker {
                                     }
                                 }
                             }
-                            // An event with outputs stays active after it matches (a milestone).
+                            // An event with outputs that is Active after it matches (a
+                            // milestone): only when a matched event passed it Active again,
+                            // its own self-loop included (RealityEngine_CI#1028).
                             if !ev.outputs.is_empty() && is_active(e) {
                                 next.insert(e.clone());
                             }
