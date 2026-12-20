@@ -210,12 +210,20 @@ impl PerceptionEngine {
         )
     }
 
-    /// The run state, and nothing of the RE's.
-    fn reset(&mut self) {
+    /// The run state, and nothing of the RE's. When `clear_audit` is true,
+    /// also empties the PE dispatch and localAI invocation ledgers
+    /// (SURFACE_SPEC.md; RealityEngine_CI#1025).
+    fn reset(&mut self, clear_audit: bool) {
         self.global_step = 0;
         self.persistent_vector = vec![0.0; self.dimension];
         self.last_push = Value::Null;
         self.reset_sources();
+        if clear_audit {
+            self.dispatch.clear_ledger();
+            if let Ok(mut records) = self.localai_ledger.lock() {
+                records.clear();
+            }
+        }
     }
 }
 
@@ -350,11 +358,32 @@ async fn config(State(pe): State<SharedPe>, body: Bytes) -> Answer {
     Ok(Json(answer))
 }
 
-async fn reset(State(pe): State<SharedPe>) -> Answer {
+async fn reset(
+    State(pe): State<SharedPe>,
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
+    body: Bytes,
+) -> Answer {
+    // clearAudit — opt-in, default false (SURFACE_SPEC.md; RealityEngine_CI#1025).
+    // Malformed or absent body keeps the default rather than refusing the reset.
+    let parsed: Value = if body.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&body).unwrap_or(Value::Null)
+    };
+    let clear_audit = query
+        .get("clearAudit")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1")
+        || parsed.get("clearAudit").is_some_and(|v| {
+            v.as_bool().unwrap_or(false)
+                || v.as_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("true") || s == "1")
+        });
     let mut state = write(&pe)?;
-    state.reset();
+    state.reset(clear_audit);
     state.broadcast_state();
-    Ok(Json(json!({ "success": true })))
+    Ok(Json(
+        json!({ "success": true, "auditCleared": clear_audit }),
+    ))
 }
 
 fn router(pe: SharedPe) -> Router {
