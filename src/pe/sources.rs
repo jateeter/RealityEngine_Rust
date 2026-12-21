@@ -713,12 +713,23 @@ impl PerceptionEngine {
                 writer[cell as usize] = Some(source);
             }
         }
+        // A don't-care the RE committed (SURFACE_SPEC 1.6.3) never reaches the
+        // ISRE: a cell no source wrote presents 0 (1.6.2).
+        for (value, w) in out.iter_mut().zip(&writer) {
+            if *value == -1.0 && w.is_none() {
+                *value = 0.0;
+            }
+        }
         for (cell, (machine, transformation)) in &self.osre_fold {
             let Some(source) = usize::try_from(*cell).ok().and_then(|c| *writer.get(c)?) else {
                 continue;
             };
             let c = *cell as usize;
             let (s, o) = (out[c], self.persistent_vector[c]);
+            // A don't-care OSRE cell abstains: the source's value stands (1.6.3).
+            if o == -1.0 {
+                continue;
+            }
             let provider = source.provider();
             let entry = self.registry.entries.get(&c);
             let named = entry.is_some_and(|e| e.provider_ranks.contains_key(&provider));
