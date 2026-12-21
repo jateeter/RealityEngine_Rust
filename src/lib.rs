@@ -924,7 +924,11 @@ impl Machine {
                         }));
                     }
                 }
-                if !event.initial && event.outputs.is_empty() && !event.next_ids.is_empty() {
+                // A matched non-initial event keeps nothing, final or not: the next
+                // Active set is the initial events plus every follower of every
+                // matched event, its own self-loop included (RealityEngine_CI#1028,
+                // MACHINE_CONCEPT §1).
+                if !event.initial {
                     event.active = false;
                     event.predecessor_chain.clear();
                 }
@@ -3742,6 +3746,156 @@ mod tests {
         assert!(engine.history.is_empty());
     }
 
+    /// The transition rule (RealityEngine_CI#1028, MACHINE_CONCEPT §1; owner,
+    /// 2026-12-20). Each CES is a regular expression and the Active attribute is
+    /// a parse of it: initial events are always Active, so a word may start at
+    /// any step, and a final event presents at step t exactly when the run of
+    /// ISREs ending at t is a word. A matched event keeps nothing; the next
+    /// Active set is the initial events plus every follower of every matched
+    /// event, its own self-loop included. Letters are two-cell vectors under
+    /// equals: a = (1, 0), b = (0, 1), c = (1, 1).
+    fn rule_letter(l: char) -> [f64; 2] {
+        match l {
+            'a' => [1.0, 0.0],
+            'b' => [0.0, 1.0],
+            _ => [1.0, 1.0],
+        }
+    }
+
+    /// (id, letter, initial, final, followers)
+    type RuleEvent = (&'static str, char, bool, bool, &'static [&'static str]);
+
+    fn rule_machine(events: &[RuleEvent]) -> Value {
+        let events: Vec<Value> = events
+            .iter()
+            .map(|(id, letter, initial, fin, next)| {
+                let l = rule_letter(*letter);
+                let mut e = json!({
+                    "id": id, "isInitial": initial,
+                    "elements": [{ "value": l[0] }, { "value": l[1] }],
+                    "nextEventIds": next,
+                });
+                if *fin {
+                    e["outputEvents"] = json!([{ "id": format!("{id}-out"), "vector": [1] }]);
+                }
+                e
+            })
+            .collect();
+        json!({ "version": "1.0.0", "machine": {
+            "name": "Rule", "matchAlgorithm": "equals", "arbiterRule": "passthrough",
+            "perceptualMapping": { "input": { "offset": 0, "length": 2 }, "output": { "offset": 2, "length": 1 } },
+            "sequences": [{ "id": "s", "events": events }],
+        }})
+    }
+
+    /// The steps (1-based) at which the CES presented an output.
+    fn rule_presentations(events: &[RuleEvent], series: &str) -> Vec<usize> {
+        let mut engine = Engine::new(8);
+        let id = engine.load_machine(rule_machine(events)).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let mut got = Vec::new();
+        for (i, l) in series.chars().enumerate() {
+            let r = engine.process_machine(&id, &rule_letter(l)).unwrap();
+            if !r["sequenceResults"]["s"]["assertedOutputs"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+            {
+                got.push(i + 1);
+            }
+        }
+        got
+    }
+
+    #[test]
+    fn the_transition_rule_is_the_parse_of_the_expression() {
+        // c*(a+b)*c: words c, cc, cac, cbc, caac, ...; a lone c is a word, so the
+        // final c is initial as well.
+        let c_star_ab_star_c: &[RuleEvent] = &[
+            ("e1", 'c', true, false, &["e1", "e2", "e3", "e4"]),
+            ("e2", 'a', false, false, &["e2", "e3", "e4"]),
+            ("e3", 'b', false, false, &["e2", "e3", "e4"]),
+            ("e4", 'c', true, true, &[]),
+        ];
+        let c_ab_c: &[RuleEvent] = &[
+            ("e1", 'c', true, false, &["e2", "e3"]),
+            ("e2", 'a', false, false, &["e4"]),
+            ("e3", 'b', false, false, &["e4"]),
+            ("e4", 'c', false, true, &[]),
+        ];
+        let ccc: &[RuleEvent] = &[
+            ("e1", 'c', true, false, &["e2"]),
+            ("e2", 'c', false, false, &["e3"]),
+            ("e3", 'c', false, true, &[]),
+        ];
+        let c_star: &[RuleEvent] = &[("e1", 'c', true, true, &["e1"])];
+        let ab_plus: &[RuleEvent] = &[
+            ("a", 'a', true, false, &["b"]),
+            ("b", 'b', false, true, &["b"]),
+        ];
+        // (a+b)+c: the RealityEngine_CI#1028 probe CES (written there as (a+b)*c).
+        let ab_plus_c: &[RuleEvent] = &[
+            ("a", 'a', true, false, &["a", "b", "c"]),
+            ("b", 'b', true, false, &["a", "b", "c"]),
+            ("c", 'c', false, true, &[]),
+        ];
+        let cases: &[(&str, &[RuleEvent], &str, &[usize])] = &[
+            ("c*(a+b)*c <c>", c_star_ab_star_c, "c", &[1]),
+            ("c*(a+b)*c <c,c,c>", c_star_ab_star_c, "ccc", &[1, 2, 3]),
+            ("c*(a+b)*c <c,a,c>", c_star_ab_star_c, "cac", &[1, 3]),
+            ("c*(a+b)*c <c,a,b,c>", c_star_ab_star_c, "cabc", &[1, 4]),
+            ("c*(a+b)*c <a,c>", c_star_ab_star_c, "ac", &[2]),
+            ("c(a+b)c <c,c,c>", c_ab_c, "ccc", &[]),
+            ("c(a+b)c <c,a,c>", c_ab_c, "cac", &[3]),
+            ("c(a+b)c <c,b,c>", c_ab_c, "cbc", &[3]),
+            ("ccc <c,c>", ccc, "cc", &[]),
+            ("ccc <c,c,c>", ccc, "ccc", &[3]),
+            ("ccc <c,c,a,c>", ccc, "ccac", &[]),
+            ("c* <c>", c_star, "c", &[1]),
+            ("c* <c,c,c>", c_star, "ccc", &[1, 2, 3]),
+            ("ab+ <a,b,b>", ab_plus, "abb", &[2, 3]),
+            ("ab+ <a,b,a,b>", ab_plus, "abab", &[2, 4]),
+            ("(a+b)+c <a,c,c>", ab_plus_c, "acc", &[2]),
+            ("(a+b)+c <a,c,a,c>", ab_plus_c, "acac", &[2, 4]),
+        ];
+        for (name, ces, series, want) in cases {
+            assert_eq!(rule_presentations(ces, series), *want, "{name}");
+        }
+    }
+
+    /// A matched final event is inactive at the next step unless a matched event
+    /// passed it Active; a matched non-initial event without followers likewise;
+    /// a final event that does not match presents nothing and passes nothing on.
+    #[test]
+    fn a_matched_event_keeps_nothing() {
+        let mut engine = Engine::new(8);
+        let id = engine
+            .load_machine(rule_machine(&[
+                ("a", 'a', true, false, &["b", "d"]),
+                ("b", 'b', false, true, &[]),
+                ("d", 'b', false, false, &[]),
+            ]))
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        engine.process_machine(&id, &rule_letter('a')).unwrap();
+        let r = engine.process_machine(&id, &rule_letter('b')).unwrap();
+        assert_eq!(
+            r["sequenceResults"]["s"]["matchedEvents"],
+            json!(["b", "d"])
+        );
+        // Nothing passed b or d Active: the next b matches nothing.
+        let r = engine.process_machine(&id, &rule_letter('b')).unwrap();
+        assert_eq!(r["sequenceResults"]["s"]["matchedEvents"], json!([]));
+        engine.process_machine(&id, &rule_letter('a')).unwrap();
+        let r = engine.process_machine(&id, &rule_letter('c')).unwrap();
+        assert_eq!(r["sequenceResults"]["s"]["assertedOutputs"], json!([]));
+        assert_eq!(r["sequenceResults"]["s"]["activatedEvents"], json!([]));
+    }
+
     #[test]
     fn output_merge_uses_full_collection_and_refuses_missing_chain_top() {
         assert_eq!(
@@ -4178,7 +4332,10 @@ mod tests {
         assert_eq!(x["close"]["step"], json!(4));
         assert_eq!(y["chain"], x["id"]);
         assert_eq!(y["fedBy"], json!([x["id"]]));
-        assert_eq!(z["outcome"], "completed");
+        // z holds b at step 5; b no longer stays Active by matching
+        // (RealityEngine_CI#1028), so the c at step 6 belongs to an earlier
+        // K-line's path and z is subsumed.
+        assert_eq!(z["outcome"], "subsumed");
         assert_eq!(z["continues"], x["id"]);
         assert_eq!(z["chain"], z["id"]);
         assert_eq!(z["fedBy"], json!([y["id"]]));
@@ -4335,9 +4492,13 @@ mod tests {
                 .await
             }
         };
-        // Off: nothing is captured.
+        // Off: nothing is captured. A completed start-finish, then start again,
+        // so `finish` is Active (passed by `start`) when capture turns on. A
+        // matched event keeps nothing (RealityEngine_CI#1028), so only a path in
+        // flight leaves an event Active for an entry K-line to open on.
         push(1.0).await;
         push(0.0).await;
+        push(1.0).await;
         let (_, body) = send(&app, "GET", "/api/klines", None).await;
         assert_eq!(body, json!({ "klines": [], "next": null }));
 
@@ -4355,8 +4516,8 @@ mod tests {
         push(0.0).await; // `finish` matches: completed
         let (_, body) = send(&app, "GET", "/api/klines", None).await;
         let klines = body["klines"].as_array().unwrap();
-        // Capture started with `finish` still active from the uncaptured drive
-        // and no K-line holding it: an `entry` opens and is abandoned when
+        // Capture started with `finish` Active from the uncaptured drive and no
+        // K-line holding it: an `entry` opens and is abandoned when
         // `start`'s value fails it (SURFACE_SPEC "Windows", openings).
         assert_eq!(klines.len(), 2, "{body}");
         assert_eq!(
@@ -4380,7 +4541,7 @@ mod tests {
             .map(|p| p["event"].as_str().unwrap())
             .collect();
         assert_eq!(path, ["start", "finish"]);
-        assert_eq!(k["sustain"], json!({ "through": 3, "ended": false }));
+        assert_eq!(k["sustain"], json!({ "through": 4, "ended": false }));
         assert_eq!(k["scope"], json!(["two-step"]));
         let id = k["id"].as_str().unwrap().to_owned();
         let (status, one) = send(&app, "GET", &format!("/api/klines/{id}"), None).await;
