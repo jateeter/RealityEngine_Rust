@@ -924,7 +924,11 @@ impl Machine {
                         }));
                     }
                 }
-                if !event.initial && event.outputs.is_empty() && !event.next_ids.is_empty() {
+                // A matched non-initial event keeps nothing, final or not: the next
+                // Active set is the initial events plus every follower of every
+                // matched event, its own self-loop included (RealityEngine_CI#1028,
+                // MACHINE_CONCEPT §1).
+                if !event.initial {
                     event.active = false;
                     event.predecessor_chain.clear();
                 }
@@ -962,9 +966,21 @@ impl Machine {
             _ => !all_outputs.is_empty(),
         };
         let picked = if has_output {
+            let asserted_outputs: Vec<Value> = all_outputs
+                .iter()
+                .map(|(_, source, prov)| {
+                    json!({
+                        "outputVectorId": source.id,
+                        "vector": source.vector,
+                        "provenance": prov,
+                    })
+                })
+                .collect();
             all_outputs.first().map(|(_, output, provenance)| {
                 // The pick is a new output, minted per transition, as every
-                // engine mints it; `sources` names the outputs it came from.
+                // engine mints it; `sources` names the outputs it came from and
+                // `assertedOutputs` preserves every asserting member's vector
+                // and provenance in canonical fold order (Machines#164 Reading 2).
                 json!({
                     "id": format!("machine-output-{}", new_machine_id().trim_start_matches("machine-")),
                     "vector": output.vector,
@@ -975,6 +991,7 @@ impl Machine {
                     },
                     "timestamp": timestamp,
                     "provenance": provenance,
+                    "assertedOutputs": asserted_outputs,
                 })
             })
         } else {
@@ -2443,11 +2460,23 @@ impl Engine {
                     return None;
                 }
                 // SURFACE_SPEC.md, "POST /api/engine/process": outputs =
-                // [r.machineOutput for r in results if r.machineOutput]. One
-                // arbitrated output per machine that fired, the output itself;
-                // the per-machine detail stays on POST /api/machines/:id/process.
+                // [{ **r.machineOutput, "mergedOutput": r.mergedOutput } for r in results if r.machineOutput].
+                // One arbitrated output per machine that fired, carrying both
+                // `assertedOutputs` (every firing member) and `mergedOutput`
+                // (RealityEngine_Machines#164 Reading 2).
                 let mut result = machine.present(machine_input, coverage);
-                Some(result.get_mut("machineOutput")?.take()).filter(|output| !output.is_null())
+                let mut output = result.get_mut("machineOutput")?.take();
+                if output.is_null() {
+                    return None;
+                }
+                let merged = result
+                    .get_mut("mergedOutput")
+                    .map(Value::take)
+                    .unwrap_or(Value::Null);
+                if let Some(obj) = output.as_object_mut() {
+                    obj.insert("mergedOutput".to_string(), merged);
+                }
+                Some(output)
             })
             .collect();
         let result = json!({
@@ -2841,7 +2870,6 @@ async fn klines_list(
         sequence: get("sequence"),
         kind: get("kind"),
         open_reason: get("openReason"),
-        chain: get("chain"),
     };
     Ok(Json(state.klines.list_filtered(
         &filter,
@@ -3742,6 +3770,156 @@ mod tests {
         assert!(engine.history.is_empty());
     }
 
+    /// The transition rule (RealityEngine_CI#1028, MACHINE_CONCEPT §1; owner,
+    /// 2026-12-20). Each CES is a regular expression and the Active attribute is
+    /// a parse of it: initial events are always Active, so a word may start at
+    /// any step, and a final event presents at step t exactly when the run of
+    /// ISREs ending at t is a word. A matched event keeps nothing; the next
+    /// Active set is the initial events plus every follower of every matched
+    /// event, its own self-loop included. Letters are two-cell vectors under
+    /// equals: a = (1, 0), b = (0, 1), c = (1, 1).
+    fn rule_letter(l: char) -> [f64; 2] {
+        match l {
+            'a' => [1.0, 0.0],
+            'b' => [0.0, 1.0],
+            _ => [1.0, 1.0],
+        }
+    }
+
+    /// (id, letter, initial, final, followers)
+    type RuleEvent = (&'static str, char, bool, bool, &'static [&'static str]);
+
+    fn rule_machine(events: &[RuleEvent]) -> Value {
+        let events: Vec<Value> = events
+            .iter()
+            .map(|(id, letter, initial, fin, next)| {
+                let l = rule_letter(*letter);
+                let mut e = json!({
+                    "id": id, "isInitial": initial,
+                    "elements": [{ "value": l[0] }, { "value": l[1] }],
+                    "nextEventIds": next,
+                });
+                if *fin {
+                    e["outputEvents"] = json!([{ "id": format!("{id}-out"), "vector": [1] }]);
+                }
+                e
+            })
+            .collect();
+        json!({ "version": "1.0.0", "machine": {
+            "name": "Rule", "matchAlgorithm": "equals", "arbiterRule": "passthrough",
+            "perceptualMapping": { "input": { "offset": 0, "length": 2 }, "output": { "offset": 2, "length": 1 } },
+            "sequences": [{ "id": "s", "events": events }],
+        }})
+    }
+
+    /// The steps (1-based) at which the CES presented an output.
+    fn rule_presentations(events: &[RuleEvent], series: &str) -> Vec<usize> {
+        let mut engine = Engine::new(8);
+        let id = engine.load_machine(rule_machine(events)).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let mut got = Vec::new();
+        for (i, l) in series.chars().enumerate() {
+            let r = engine.process_machine(&id, &rule_letter(l)).unwrap();
+            if !r["sequenceResults"]["s"]["assertedOutputs"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+            {
+                got.push(i + 1);
+            }
+        }
+        got
+    }
+
+    #[test]
+    fn the_transition_rule_is_the_parse_of_the_expression() {
+        // c*(a+b)*c: words c, cc, cac, cbc, caac, ...; a lone c is a word, so the
+        // final c is initial as well.
+        let c_star_ab_star_c: &[RuleEvent] = &[
+            ("e1", 'c', true, false, &["e1", "e2", "e3", "e4"]),
+            ("e2", 'a', false, false, &["e2", "e3", "e4"]),
+            ("e3", 'b', false, false, &["e2", "e3", "e4"]),
+            ("e4", 'c', true, true, &[]),
+        ];
+        let c_ab_c: &[RuleEvent] = &[
+            ("e1", 'c', true, false, &["e2", "e3"]),
+            ("e2", 'a', false, false, &["e4"]),
+            ("e3", 'b', false, false, &["e4"]),
+            ("e4", 'c', false, true, &[]),
+        ];
+        let ccc: &[RuleEvent] = &[
+            ("e1", 'c', true, false, &["e2"]),
+            ("e2", 'c', false, false, &["e3"]),
+            ("e3", 'c', false, true, &[]),
+        ];
+        let c_star: &[RuleEvent] = &[("e1", 'c', true, true, &["e1"])];
+        let ab_plus: &[RuleEvent] = &[
+            ("a", 'a', true, false, &["b"]),
+            ("b", 'b', false, true, &["b"]),
+        ];
+        // (a+b)+c: the RealityEngine_CI#1028 probe CES (written there as (a+b)*c).
+        let ab_plus_c: &[RuleEvent] = &[
+            ("a", 'a', true, false, &["a", "b", "c"]),
+            ("b", 'b', true, false, &["a", "b", "c"]),
+            ("c", 'c', false, true, &[]),
+        ];
+        let cases: &[(&str, &[RuleEvent], &str, &[usize])] = &[
+            ("c*(a+b)*c <c>", c_star_ab_star_c, "c", &[1]),
+            ("c*(a+b)*c <c,c,c>", c_star_ab_star_c, "ccc", &[1, 2, 3]),
+            ("c*(a+b)*c <c,a,c>", c_star_ab_star_c, "cac", &[1, 3]),
+            ("c*(a+b)*c <c,a,b,c>", c_star_ab_star_c, "cabc", &[1, 4]),
+            ("c*(a+b)*c <a,c>", c_star_ab_star_c, "ac", &[2]),
+            ("c(a+b)c <c,c,c>", c_ab_c, "ccc", &[]),
+            ("c(a+b)c <c,a,c>", c_ab_c, "cac", &[3]),
+            ("c(a+b)c <c,b,c>", c_ab_c, "cbc", &[3]),
+            ("ccc <c,c>", ccc, "cc", &[]),
+            ("ccc <c,c,c>", ccc, "ccc", &[3]),
+            ("ccc <c,c,a,c>", ccc, "ccac", &[]),
+            ("c* <c>", c_star, "c", &[1]),
+            ("c* <c,c,c>", c_star, "ccc", &[1, 2, 3]),
+            ("ab+ <a,b,b>", ab_plus, "abb", &[2, 3]),
+            ("ab+ <a,b,a,b>", ab_plus, "abab", &[2, 4]),
+            ("(a+b)+c <a,c,c>", ab_plus_c, "acc", &[2]),
+            ("(a+b)+c <a,c,a,c>", ab_plus_c, "acac", &[2, 4]),
+        ];
+        for (name, ces, series, want) in cases {
+            assert_eq!(rule_presentations(ces, series), *want, "{name}");
+        }
+    }
+
+    /// A matched final event is inactive at the next step unless a matched event
+    /// passed it Active; a matched non-initial event without followers likewise;
+    /// a final event that does not match presents nothing and passes nothing on.
+    #[test]
+    fn a_matched_event_keeps_nothing() {
+        let mut engine = Engine::new(8);
+        let id = engine
+            .load_machine(rule_machine(&[
+                ("a", 'a', true, false, &["b", "d"]),
+                ("b", 'b', false, true, &[]),
+                ("d", 'b', false, false, &[]),
+            ]))
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        engine.process_machine(&id, &rule_letter('a')).unwrap();
+        let r = engine.process_machine(&id, &rule_letter('b')).unwrap();
+        assert_eq!(
+            r["sequenceResults"]["s"]["matchedEvents"],
+            json!(["b", "d"])
+        );
+        // Nothing passed b or d Active: the next b matches nothing.
+        let r = engine.process_machine(&id, &rule_letter('b')).unwrap();
+        assert_eq!(r["sequenceResults"]["s"]["matchedEvents"], json!([]));
+        engine.process_machine(&id, &rule_letter('a')).unwrap();
+        let r = engine.process_machine(&id, &rule_letter('c')).unwrap();
+        assert_eq!(r["sequenceResults"]["s"]["assertedOutputs"], json!([]));
+        assert_eq!(r["sequenceResults"]["s"]["activatedEvents"], json!([]));
+    }
+
     #[test]
     fn output_merge_uses_full_collection_and_refuses_missing_chain_top() {
         assert_eq!(
@@ -3816,14 +3994,18 @@ mod tests {
         assert_eq!(fired.len(), 1);
         let output = &fired[0];
         assert_eq!(output["vector"], json!([1]));
+        assert_eq!(output["mergedOutput"], json!([1]));
         assert_eq!(output["metadata"]["sources"], json!(["out"]));
         assert!(output["provenance"].is_array(), "{output}");
-        for wrapper_key in [
-            "machineId",
-            "machineOutput",
-            "mergedOutput",
-            "sequenceResults",
-        ] {
+        assert_eq!(
+            output["assertedOutputs"],
+            json!([{
+                "outputVectorId": "out",
+                "vector": [1],
+                "provenance": output["provenance"],
+            }])
+        );
+        for wrapper_key in ["machineId", "machineOutput", "sequenceResults"] {
             assert!(
                 output.get(wrapper_key).is_none(),
                 "{wrapper_key} in {output}"
@@ -3954,7 +4136,11 @@ mod tests {
     fn kl_event(id: &str, values: &[i64], initial: bool, next: &[&str], out: &[i64]) -> Value {
         let mut e = json!({
             "id": id,
-            "elements": values.iter().map(|v| json!({ "value": v, "threshold": 0.5 })).collect::<Vec<_>>(),
+            // A don't-care is a bare {"value":-1}: a threshold beside it is refused.
+            "elements": values
+                .iter()
+                .map(|v| if *v == -1 { json!({ "value": -1 }) } else { json!({ "value": v, "threshold": 0.5 }) })
+                .collect::<Vec<_>>(),
             "isInitial": initial,
         });
         if !next.is_empty() {
@@ -3973,6 +4159,15 @@ mod tests {
                                    "output": { "offset": output.0, "length": output.1 } },
             "sequences": [{ "id": "seq", "name": "seq", "events": events }],
         }})
+    }
+
+    /// The splice from K-line `from` into K-line `into` (SURFACE_SPEC "Splices").
+    fn kl_splice<'a>(recs: &'a [Value], from: &Value, into: &Value) -> Option<&'a Value> {
+        recs.iter().find(|r| {
+            r["kind"] == "splice"
+                && r["splice"]["from"]["kline"] == *from
+                && r["splice"]["into"]["kline"] == *into
+        })
     }
 
     async fn kl_drive(app: &Router, steps: &[&[(usize, f64)]]) {
@@ -4002,7 +4197,8 @@ mod tests {
         open_step: i64,
     ) -> Option<&'a Value> {
         recs.iter().find(|r| {
-            r["focal"]["machine"] == machine
+            r["kind"] != "splice"
+                && r["focal"]["machine"] == machine
                 && (if key == "reason" {
                     &r["open"]["reason"]
                 } else {
@@ -4075,9 +4271,12 @@ mod tests {
         .await;
         let recs = kl_records(&app).await;
         let c = kl_find(&recs, "Loop", "outcome", "completed", 0).expect("the loop completes");
-        assert_eq!(c["format"], "re-kline/2");
+        assert_eq!(c["format"], "re-kline/3");
         assert_eq!(kl_word(c), ["a@0", "b@1x2", "a@3", "c@4"]);
-        assert_eq!(c["chain"], c["id"]);
+        assert!(
+            c.get("chain").is_none(),
+            "chain is retired (RealityEngine_CI#1103)"
+        );
         assert_eq!(c["window"], json!({ "maxSpan": 256, "quietSteps": null }));
         assert!(c["interest"]["rest"].is_null());
         assert_eq!(recs.len(), 1, "no other K-line: {recs:?}");
@@ -4113,7 +4312,6 @@ mod tests {
         assert_eq!(w["window"]["maxSpan"], json!(3));
         assert_eq!(c["outcome"], "completed");
         assert_eq!(c["continues"], w["id"]);
-        assert_eq!(c["chain"], w["chain"]);
         assert_eq!(c["activeBefore"], w["activeAfter"]);
         assert_eq!(c["window"]["maxSpan"], json!(100));
         assert_eq!(c["interest"]["rest"], json!(2));
@@ -4134,7 +4332,7 @@ mod tests {
             .expect("an entry K-line");
         assert_eq!(e["outcome"], "completed", "{e}");
 
-        // Chains: RS1 feeds RS2; RS2 feeds back into RS1.
+        // Splices: RS1 into RS2, and RS2 back into RS1 (RealityEngine_CI#1103).
         let app = app_with_machines(vec![
             kl_machine(
                 "RS1",
@@ -4161,27 +4359,126 @@ mod tests {
         kl_drive(
             &app,
             &[
-                &[(0, 1.0)],
-                &[(0, 1.0)],
-                &[(0, 1.0), (2, 1.0)],
-                &[(0, 1.0), (2, 1.0)],
-                &[(0, 1.0), (2, 1.0)],
-                &[(0, 1.0), (2, 1.0)],
-                &[(1, 1.0)],
+                &[(0, 1.0)],           // 0: RS1 departs (X)
+                &[(0, 1.0)],           // 1: X's milestone b writes cell 2 = 1
+                &[(0, 1.0), (2, 1.0)], // 2: RS2 departs on a2 (Y): X splices into Y
+                &[(0, 1.0), (2, 1.0)], // 3: Y completes on b2, writing cell 1 = 1
+                &[(1, 1.0)],           // 4: X's c reads cell 1: Y splices into X
             ],
         )
         .await;
         let recs = kl_records(&app).await;
-        let x = kl_find(&recs, "RS1", "outcome", "fed-back", 0).expect("RS1 fed-back");
+        let x = kl_find(&recs, "RS1", "outcome", "completed", 0).expect("RS1 completes");
         let y = kl_find(&recs, "RS2", "outcome", "completed", 2).expect("RS2 completes");
-        let z = kl_find(&recs, "RS1", "reason", "feedback", 5).expect("a feedback K-line");
         assert_eq!(x["close"]["step"], json!(4));
-        assert_eq!(y["chain"], x["id"]);
-        assert_eq!(y["fedBy"], json!([x["id"]]));
-        assert_eq!(z["outcome"], "completed");
-        assert_eq!(z["continues"], x["id"]);
-        assert_eq!(z["chain"], z["id"]);
-        assert_eq!(z["fedBy"], json!([y["id"]]));
+        assert_eq!(y["close"]["step"], json!(3));
+        for r in &recs {
+            assert_ne!(r["outcome"], "fed-back", "nothing closes fed-back");
+            assert_ne!(r["open"]["reason"], "feedback", "nothing opens on feedback");
+        }
+        let xy = kl_splice(&recs, &x["id"], &y["id"]).expect("X splices into Y");
+        assert_eq!(xy["format"], "re-kline/3");
+        assert_eq!(xy["outcome"], "completed");
+        assert_eq!(xy["splice"]["step"], json!(2));
+        assert_eq!(kline::jcs(&xy["splice"]["cells"]), "[[2,1]]");
+        assert_eq!(xy["open"]["step"], json!(0));
+        assert_eq!(xy["open"]["reason"], "splice");
+        assert_eq!(xy["close"]["step"], json!(3));
+        assert_eq!(kl_word(xy), ["a@0", "b@1", "a2@2", "b2@3"]);
+        assert_eq!(xy["focal"]["machine"], "RS2");
+        assert_eq!(xy["splice"]["change"], "machine");
+        assert_eq!(xy["splice"]["from"]["machine"], "RS1");
+        assert_eq!(xy["splice"]["into"]["machine"], "RS2");
+        assert!(
+            xy["splice"]["from"]["domain"].is_null() && xy["splice"]["into"]["domain"].is_null()
+        );
+        let yx = kl_splice(&recs, &y["id"], &x["id"]).expect("Y splices back into X");
+        assert_eq!(yx["splice"]["step"], json!(4));
+        assert_eq!(kline::jcs(&yx["splice"]["cells"]), "[[1,1]]");
+        assert_eq!(kl_word(yx), ["a2@2", "b2@3", "c@4"]);
+        assert_eq!(yx["open"]["step"], json!(2));
+        assert_eq!(yx["close"]["step"], json!(4));
+        // The splices mutated neither.
+        assert!(x.get("splice").is_none() && y.get("splice").is_none());
+        assert_eq!(kl_word(x).first().map(String::as_str), Some("a@0"));
+        assert_eq!(kl_word(x).last().map(String::as_str), Some("c@4"));
+
+        // The machine change at the splice point (owner, 2026-12-20): sequence.
+        let two = json!({ "version": "1.0.0", "machine": {
+            "name": "Two", "description": "kline test", "metadata": { "domain": "alpha" },
+            "arbiterRule": "PASSTHROUGH", "matchAlgorithm": "gte",
+            "perceptualMapping": { "input": { "offset": 10, "length": 2 }, "output": { "offset": 11, "length": 1 } },
+            "sequences": [
+                { "id": "p", "name": "p", "events": [
+                    kl_event("p1", &[1, -1], true, &["p2"], &[]), kl_event("p2", &[1, -1], false, &[], &[1]) ] },
+                { "id": "q", "name": "q", "events": [
+                    kl_event("q1", &[-1, 1], true, &["q2"], &[]), kl_event("q2", &[-1, 1], false, &[], &[1]) ] },
+            ],
+        }});
+        let app = app_with_machines(vec![two]).await;
+        on(&app, "klineCapture", json!(true)).await;
+        kl_drive(
+            &app,
+            &[&[(10, 1.0)], &[(10, 1.0)], &[(11, 1.0)], &[(11, 1.0)]],
+        )
+        .await;
+        let recs = kl_records(&app).await;
+        let pk = kl_find(&recs, "Two", "outcome", "completed", 0).expect("P completes");
+        let qk = kl_find(&recs, "Two", "outcome", "completed", 2).expect("Q completes");
+        let sp = kl_splice(&recs, &pk["id"], &qk["id"])
+            .expect("a splice between two CESs of one machine");
+        assert_eq!(sp["splice"]["change"], "sequence");
+        assert_eq!(sp["splice"]["from"]["sequence"], "p");
+        assert_eq!(sp["splice"]["into"]["sequence"], "q");
+        assert_eq!(sp["splice"]["from"]["domain"], "alpha");
+        assert_eq!(sp["splice"]["into"]["domain"], "alpha");
+        assert_eq!(kl_word(sp), ["p1@0", "p2@1", "q1@2", "q2@3"]);
+
+        // Domain.
+        let with_domain = |mut m: Value, d: &str| {
+            m["machine"]["metadata"] = json!({ "domain": d });
+            m
+        };
+        let app = app_with_machines(vec![
+            with_domain(
+                kl_machine(
+                    "D1",
+                    (20, 1),
+                    (21, 1),
+                    vec![
+                        kl_event("d1a", &[1], true, &["d1b"], &[]),
+                        kl_event("d1b", &[1], false, &[], &[1]),
+                    ],
+                ),
+                "alpha",
+            ),
+            with_domain(
+                kl_machine(
+                    "D2",
+                    (21, 1),
+                    (22, 1),
+                    vec![
+                        kl_event("d2a", &[1], true, &["d2b"], &[]),
+                        kl_event("d2b", &[1], false, &[], &[1]),
+                    ],
+                ),
+                "beta",
+            ),
+        ])
+        .await;
+        on(&app, "klineCapture", json!(true)).await;
+        kl_drive(
+            &app,
+            &[&[(20, 1.0)], &[(20, 1.0)], &[(21, 1.0)], &[(21, 1.0)]],
+        )
+        .await;
+        let recs = kl_records(&app).await;
+        let a = kl_find(&recs, "D1", "outcome", "completed", 0).expect("D1 completes");
+        let b = kl_find(&recs, "D2", "outcome", "completed", 2).expect("D2 completes");
+        let sp = kl_splice(&recs, &a["id"], &b["id"]).expect("D1 splices into D2");
+        assert_eq!(sp["splice"]["change"], "domain");
+        assert_eq!(sp["splice"]["from"]["domain"], "alpha");
+        assert_eq!(sp["splice"]["into"]["domain"], "beta");
 
         // Self-feed: one member, one run.
         let app = app_with_machines(vec![kl_machine(
@@ -4210,7 +4507,10 @@ mod tests {
         let recs = kl_records(&app).await;
         let s = kl_find(&recs, "Self", "outcome", "completed", 0).expect("self-feed completes");
         assert_eq!(kl_word(s), ["s1@0", "s2@1x3", "s3@4"]);
-        assert_eq!(s["fedBy"], json!([]));
+        assert!(
+            recs.iter().all(|r| r["kind"] != "splice"),
+            "self-feed never splices"
+        );
         assert_eq!(recs.len(), 1);
 
         // CESs that are not disjoint: 422, nothing interned.
@@ -4335,9 +4635,13 @@ mod tests {
                 .await
             }
         };
-        // Off: nothing is captured.
+        // Off: nothing is captured. A completed start-finish, then start again,
+        // so `finish` is Active (passed by `start`) when capture turns on. A
+        // matched event keeps nothing (RealityEngine_CI#1028), so only a path in
+        // flight leaves an event Active for an entry K-line to open on.
         push(1.0).await;
         push(0.0).await;
+        push(1.0).await;
         let (_, body) = send(&app, "GET", "/api/klines", None).await;
         assert_eq!(body, json!({ "klines": [], "next": null }));
 
@@ -4355,8 +4659,8 @@ mod tests {
         push(0.0).await; // `finish` matches: completed
         let (_, body) = send(&app, "GET", "/api/klines", None).await;
         let klines = body["klines"].as_array().unwrap();
-        // Capture started with `finish` still active from the uncaptured drive
-        // and no K-line holding it: an `entry` opens and is abandoned when
+        // Capture started with `finish` Active from the uncaptured drive and no
+        // K-line holding it: an `entry` opens and is abandoned when
         // `start`'s value fails it (SURFACE_SPEC "Windows", openings).
         assert_eq!(klines.len(), 2, "{body}");
         assert_eq!(
@@ -4380,7 +4684,7 @@ mod tests {
             .map(|p| p["event"].as_str().unwrap())
             .collect();
         assert_eq!(path, ["start", "finish"]);
-        assert_eq!(k["sustain"], json!({ "through": 3, "ended": false }));
+        assert_eq!(k["sustain"], json!({ "through": 4, "ended": false }));
         assert_eq!(k["scope"], json!(["two-step"]));
         let id = k["id"].as_str().unwrap().to_owned();
         let (status, one) = send(&app, "GET", &format!("/api/klines/{id}"), None).await;
@@ -4433,7 +4737,7 @@ mod tests {
         let text = String::from_utf8(bytes.to_vec()).unwrap();
         let (header, records) = text.split_once('\n').unwrap();
         let header: Value = serde_json::from_str(header).unwrap();
-        assert_eq!(header["format"], "re-kline-bundle/2");
+        assert_eq!(header["format"], "re-kline-bundle/3");
         assert_eq!(header["controls"]["klineMaxSpan"], json!(256));
         assert_eq!(
             header["sha256"],
@@ -7648,4 +7952,23 @@ mod dont_care_tests {
             ]
         );
     }
+}
+
+/// Whether the output a final event presents is latched: the event's
+/// `latchedOutput`, else its CES's, else the machine's, else single-shot
+/// (SURFACE_SPEC "Latched and single-shot outputs", 1.6.3).
+pub(crate) fn output_latched(machine: &Machine, sequence_id: &str, event_id: &str) -> bool {
+    let raw = &machine.raw;
+    let sequence = raw
+        .get("sequences")
+        .and_then(Value::as_array)
+        .and_then(|s| s.iter().find(|s| s["id"].as_str() == Some(sequence_id)));
+    let event = sequence
+        .and_then(|s| s["events"].as_array())
+        .and_then(|e| e.iter().find(|e| e["id"].as_str() == Some(event_id)));
+    [event, sequence, Some(raw)]
+        .into_iter()
+        .flatten()
+        .find_map(|declared| declared.get("latchedOutput").and_then(Value::as_bool))
+        .unwrap_or(false)
 }

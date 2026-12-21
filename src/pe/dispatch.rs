@@ -402,6 +402,10 @@ impl PerceptionEngine {
             return;
         }
         for op in step["mergeBatch"].as_array().into_iter().flatten() {
+            // A hold entry asserts nothing, so it dispatches nothing (1.6.3).
+            if op["hold"] == json!(true) {
+                continue;
+            }
             if !op["governance"].is_object() {
                 self.dispatch.dropped_no_governance += 1;
                 continue;

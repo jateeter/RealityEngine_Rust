@@ -363,11 +363,10 @@ pub(crate) struct Meta {
     line: usize,
     segment: String,
     offset: u64,
-    /// re-kline/1 or re-kline/2; empty for a composition record.
+    /// re-kline/1, /2 or /3; empty for a composition record.
     format: String,
     kind: String,
     open_reason: String,
-    chain: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -510,15 +509,14 @@ impl Store {
             return; // an unparseable line inside a segment is not a record
         };
         match j["format"].as_str() {
-            Some(f @ ("re-kline/1" | "re-kline/2")) => {
-                let v2 = f == "re-kline/2";
-                let id = j["id"].as_str().unwrap_or_default().to_owned();
+            Some(f @ ("re-kline/1" | "re-kline/2" | "re-kline/3")) => {
+                let v2 = f != "re-kline/1";
                 if let Some(seg) = self.segments.iter_mut().find(|s| s.name == segment)
                     && seg.format.is_empty()
                 {
                     seg.format = f.to_owned();
                 }
-                // A re-kline/1 record reads as an episode departure rooting its own chain.
+                // A re-kline/1 record reads as an episode departure.
                 let meta = Meta {
                     format: f.to_owned(),
                     kind: if v2 {
@@ -533,13 +531,6 @@ impl Store {
                         "departure"
                     }
                     .to_owned(),
-                    chain: if v2 {
-                        j["chain"]
-                            .as_str()
-                            .map_or_else(|| id.clone(), str::to_owned)
-                    } else {
-                        id.clone()
-                    },
                     id: j["id"].as_str().unwrap_or_default().to_owned(),
                     machine: j["focal"]["machine"]
                         .as_str()
@@ -637,7 +628,7 @@ impl Store {
         let format = lines
             .iter()
             .filter_map(|l| l["format"].as_str())
-            .find(|f| *f == "re-kline/1" || *f == "re-kline/2")
+            .find(|f| *f == "re-kline/1" || *f == "re-kline/2" || *f == "re-kline/3")
             .unwrap_or_default()
             .to_owned();
         let si = self.active_segment(fingerprint, commit, &format)?;
@@ -965,8 +956,9 @@ struct Open {
     reason: String,
     rank: i64,
     continues: String,
-    chain: String,
-    fed_by: Vec<String>,
+    /// The K-lines spliced into this one, each at the first step it
+    /// qualified, as checkpoint objects (SURFACE_SPEC "Splices", RealityEngine_CI#1103).
+    spliced: Vec<Value>,
     max_span: i64,
     rest: i64,
     rest_in: BTreeMap<i64, f64>,
@@ -974,7 +966,6 @@ struct Open {
     hist_isre: BTreeMap<i64, i64>,
     hist_osre: BTreeMap<i64, i64>,
     claim: String,
-    join: String,
     // phase 2: a flow K-line (SURFACE_SPEC "Flow windows", readings 14-21)
     kind: String,
     quiet_steps: i64,
@@ -985,17 +976,8 @@ struct Open {
 /// A machine's settled pair: (step, ISRE cells, OSRE cells); step -1 is the zero pair.
 type SettledPair = (i64, BTreeMap<i64, f64>, BTreeMap<i64, f64>);
 
-/// Who fed a machine at a step (reading 4).
-#[derive(Clone, Debug)]
-struct Feeder {
-    id: String,
-    machine: String,
-    sequence: String,
-    open_step: i64,
-}
-
-/// A continuation or feedback K-line, opened at the start of the next step
-/// holding what its predecessor held (reading 3).
+/// A continuation, opened at the start of the next step holding what its
+/// predecessor held (reading 3).
 #[derive(Clone, Debug)]
 struct Carry {
     kind: String,
@@ -1003,23 +985,12 @@ struct Carry {
     sequence: String,
     reason: String,
     continues: String,
-    chain: String,
     held: BTreeSet<String>,
-    fed_by: Vec<String>,
-}
-
-/// A chain of K-lines across machines (SURFACE_SPEC "K-lines span machines").
-#[derive(Clone, Debug, Default)]
-struct Chain {
-    root_open_step: i64,
-    ces: BTreeSet<(String, String)>,
-    machines: BTreeSet<String>,
-    edges: BTreeSet<(String, String)>,
 }
 
 fn rank_of(reason: &str) -> i64 {
     match reason {
-        "continuation" | "feedback" => 0,
+        "continuation" => 0,
         "entry" => 1,
         _ => 3,
     }
@@ -1041,60 +1012,6 @@ fn deviation(now: &BTreeMap<i64, f64>, rest: &BTreeMap<i64, f64>) -> i64 {
     let changed = now.iter().filter(|(i, v)| rest.get(*i) != Some(*v)).count();
     let gone = rest.keys().filter(|i| !now.contains_key(*i)).count();
     (changed + gone) as i64
-}
-
-/// `to` is reached from `from` through the chain's feeds, passing another machine.
-fn downstream(c: &Chain, from: &str, to: &str) -> bool {
-    if from == to {
-        return false;
-    }
-    let mut seen: BTreeSet<&str> = BTreeSet::from([from]);
-    let mut frontier = vec![from];
-    while !frontier.is_empty() {
-        let mut next = Vec::new();
-        for f in frontier {
-            for (a, b) in &c.edges {
-                if a == f && !seen.contains(b.as_str()) {
-                    if b == to {
-                        return true;
-                    }
-                    seen.insert(b.as_str());
-                    next.push(b.as_str());
-                }
-            }
-        }
-        frontier = next;
-    }
-    false
-}
-
-/// Which chain a K-line opening on (machine, sid) joins (reading 11).
-fn join_of(
-    fed_of: &BTreeMap<String, Vec<Feeder>>,
-    member_of: &BTreeMap<String, String>,
-    chains: &BTreeMap<String, Chain>,
-    machine: &str,
-    sid: &str,
-) -> String {
-    let mut by_chain: BTreeMap<&String, Vec<&Feeder>> = BTreeMap::new();
-    for f in fed_of.get(machine).into_iter().flatten() {
-        if let Some(root) = member_of.get(&f.id) {
-            by_chain.entry(root).or_default().push(f);
-        }
-    }
-    let mut best: Option<(i64, &String)> = None;
-    for (root, fs) in by_chain {
-        let Some(c) = chains.get(root) else { continue };
-        if c.ces.contains(&(machine.to_owned(), sid.to_owned()))
-            || fs.iter().any(|f| downstream(c, machine, &f.machine))
-        {
-            continue;
-        }
-        if best.is_none_or(|(s, r)| (c.root_open_step, root) < (s, r)) {
-            best = Some((c.root_open_step, root));
-        }
-    }
-    best.map(|(_, r)| r.clone()).unwrap_or_default()
 }
 
 /// Reading 7: the record's path and pairs with each run folded into its first
@@ -1224,6 +1141,8 @@ struct Touch {
     carry: Option<usize>,
     /// A flow K-line (phase 2): ticks after its machine's episodes.
     is_flow: bool,
+    /// What it held at the start of the step: a departure, its initial event.
+    start_held: BTreeSet<String>,
 }
 
 /// GET /api/klines filters.
@@ -1234,7 +1153,6 @@ pub(crate) struct ListFilter<'a> {
     pub(crate) sequence: Option<&'a str>,
     pub(crate) kind: Option<&'a str>,
     pub(crate) open_reason: Option<&'a str>,
-    pub(crate) chain: Option<&'a str>,
 }
 
 pub(crate) struct Tracker {
@@ -1255,8 +1173,10 @@ pub(crate) struct Tracker {
     baseline: BTreeMap<String, Vec<ActiveEntry>>,
     current: BTreeMap<String, Vec<ActiveEntry>>,
     carries: Vec<Carry>,
-    chains: BTreeMap<String, Chain>,
-    member_of: BTreeMap<String, String>,
+    /// What each K-line that asserted at the last step was then: its open and path.
+    asserters: BTreeMap<String, (Stamp, Vec<PathEntry>)>,
+    /// Machine name -> `metadata.domain` (empty when undeclared).
+    domains: BTreeMap<String, String>,
     baseline_set: bool,
     /// Each machine's settled pair (reading 15): absent is the zero pair.
     rest: BTreeMap<String, SettledPair>,
@@ -1293,9 +1213,7 @@ fn opened_json(kl: &Open, step: i64) -> Value {
         "id": kl.id,
         "focal": { "machine": kl.machine, "sequence": if kl.kind == "flow" { Value::Null } else { json!(kl.sequence) } },
         "open": { "step": step, "reason": kl.reason },
-        "chain": kl.chain,
         "continues": if kl.continues.is_empty() { Value::Null } else { json!(kl.continues) },
-        "fedBy": kl.fed_by,
     })
 }
 
@@ -1318,8 +1236,8 @@ impl Default for Tracker {
             baseline: BTreeMap::new(),
             current: BTreeMap::new(),
             carries: Vec::new(),
-            chains: BTreeMap::new(),
-            member_of: BTreeMap::new(),
+            asserters: BTreeMap::new(),
+            domains: BTreeMap::new(),
             baseline_set: false,
             rest: BTreeMap::new(),
             delta: StepDelta::default(),
@@ -1403,27 +1321,152 @@ impl Tracker {
         self.baseline_set = true;
     }
 
-    fn drop_dead_chains(&mut self) {
-        let live: BTreeSet<String> = self
-            .open
-            .iter()
-            .map(|k| k.id.clone())
-            .chain(self.sustain.iter().map(|s| s.id.clone()))
-            .collect();
-        let mut keep: BTreeSet<String> = self
-            .carries
-            .iter()
-            .filter(|c| !c.chain.is_empty())
-            .map(|c| c.chain.clone())
-            .collect();
-        self.member_of.retain(|id, root| {
-            let l = live.contains(id);
-            if l {
-                keep.insert(root.clone());
+    /// Splices into `kl` at step `k` (SURFACE_SPEC "Splices", RealityEngine_CI#1103).
+    /// K_i, which asserted cell c = v at step k-1 (v not -1), splices into `kl`,
+    /// on another CES of the same machine or of any other machine, when an event
+    /// `kl` held or opened on at the start of k reads c (its element there is not
+    /// -1) and the fold placed v there (ISRE_k[c] = v). One splice per pair, at
+    /// the first step it qualifies; it mutates neither. Returns the new ones.
+    fn find_splices(
+        &self,
+        m: Option<&Machine>,
+        kl: &Open,
+        start_held: &BTreeSet<String>,
+        k: i64,
+        now_index: usize,
+    ) -> Vec<Value> {
+        let mut out = Vec::new();
+        let (Some(m), Some(before)) = (m, self.record_for(k - 1)) else {
+            return out;
+        };
+        let Some(seq) = m.sequences.get(&kl.sequence) else {
+            return out;
+        };
+        if start_held.is_empty() {
+            return out;
+        }
+        let input = kl.input;
+        let isre = cells_in(&self.ring[now_index].isre, input);
+        let mut found: BTreeMap<String, (String, String, BTreeMap<i64, f64>)> = BTreeMap::new();
+        for op in &before.ops {
+            for (i, v) in op.values.iter().enumerate() {
+                let i = i as i64;
+                if i >= op.region.1 {
+                    break;
+                }
+                let c = op.region.0 + i;
+                if *v == -1.0 || c < input.0 || c >= input.0 + input.1 || isre.get(&c) != Some(v) {
+                    continue;
+                }
+                let idx = (c - input.0) as usize;
+                let reads = start_held.iter().any(|e| {
+                    seq.events
+                        .get(e)
+                        .is_some_and(|ev| ev.elements.get(idx).is_some_and(|el| !el.dont_care))
+                });
+                if !reads {
+                    continue;
+                }
+                for sid in &op.sequence_ids {
+                    // The same CES feeding itself is a star inside the member.
+                    if op.machine == kl.machine && *sid == kl.sequence {
+                        continue;
+                    }
+                    if let Some(id) = before.asserted.get(&(op.machine.clone(), sid.clone())) {
+                        found
+                            .entry(id.clone())
+                            .or_insert_with(|| (op.machine.clone(), sid.clone(), BTreeMap::new()))
+                            .2
+                            .insert(c, *v);
+                    }
+                }
             }
-            l
+        }
+        for (from, (fm, fs, cells)) in found {
+            let Some((from_open, from_path)) = self.asserters.get(&from) else {
+                continue;
+            };
+            if from == kl.id || kl.spliced.iter().any(|sp| sp["from"] == from.as_str()) {
+                continue;
+            }
+            out.push(json!({
+                "from": from, "fromMachine": fm, "fromSequence": fs,
+                "fromDomain": self.domains.get(&fm).cloned().unwrap_or_default(),
+                "step": k,
+                "cells": cells.iter().map(|(i, x)| json!([i, x])).collect::<Vec<_>>(),
+                "fromOpen": from_open.json(),
+                "prefix": from_path.iter().filter(|p| p.step < k).map(PathEntry::json).collect::<Vec<_>>(),
+            }));
+        }
+        out
+    }
+
+    /// `kl`'s splice records, closing with `outcome` at `close`, in order of
+    /// (step, from), each ticked after `kl`'s own record.
+    fn splice_records(
+        &mut self,
+        kl: &Open,
+        outcome: &str,
+        close: &Stamp,
+    ) -> Result<Vec<Value>, String> {
+        let into_domain = self.domains.get(&kl.machine).cloned().unwrap_or_default();
+        let domain_json = |d: &str| if d.is_empty() { Value::Null } else { json!(d) };
+        let mut spliced = kl.spliced.clone();
+        spliced.sort_by(|a, b| {
+            (
+                number(&a["step"]) as i64,
+                a["from"].as_str().unwrap_or_default(),
+            )
+                .cmp(&(
+                    number(&b["step"]) as i64,
+                    b["from"].as_str().unwrap_or_default(),
+                ))
         });
-        self.chains.retain(|root, _| keep.contains(root));
+        let mut out = Vec::new();
+        for sp in spliced {
+            let step = number(&sp["step"]) as i64;
+            let from_machine = sp["fromMachine"].as_str().unwrap_or_default();
+            let from_domain = sp["fromDomain"].as_str().unwrap_or_default();
+            let mut open = sp["fromOpen"].clone();
+            open["reason"] = json!("splice");
+            let change = if from_machine == kl.machine {
+                "sequence"
+            } else if from_domain == into_domain {
+                "machine"
+            } else {
+                "domain"
+            };
+            let mut path: Vec<Value> = sp["prefix"].as_array().cloned().unwrap_or_default();
+            path.extend(
+                kl.path
+                    .iter()
+                    .filter(|p| p.step >= step)
+                    .map(PathEntry::json),
+            );
+            let lamport = self.tick()?;
+            out.push(json!({
+                "format": "re-kline/3",
+                "id": format!("{}:{}", self.instance, lamport),
+                "kind": "splice",
+                "corpus": { "algorithm": "sha256/resident-declared-v1", "fingerprint": self.fingerprint },
+                "focal": { "machine": kl.machine, "sequence": kl.sequence },
+                "outcome": outcome,
+                "open": open,
+                "close": close.json(),
+                // The machine change at the splice point (owner, 2026-12-20).
+                "splice": {
+                    "step": step,
+                    "cells": sp["cells"],
+                    "change": change,
+                    "from": { "kline": sp["from"], "machine": from_machine,
+                              "sequence": sp["fromSequence"], "domain": domain_json(from_domain) },
+                    "into": { "kline": kl.id, "machine": kl.machine,
+                              "sequence": kl.sequence, "domain": domain_json(&into_domain) },
+                },
+                "path": path,
+            }));
+        }
+        Ok(out)
     }
 
     /// A new K-line on `name`'s sequence `sid`, opened at `k` (its interest
@@ -1520,63 +1563,12 @@ impl Tracker {
             self.current.insert((*name).to_owned(), now);
         }
 
-        // ── Feeds (reading 4): who fed each machine at k, from step k-1 ──
-        let live_before: BTreeSet<String> = self
-            .open
-            .iter()
-            .map(|kl| kl.id.clone())
-            .chain(self.sustain.iter().map(|s| s.id.clone()))
-            .collect();
-        let mut fed_of: BTreeMap<String, Vec<Feeder>> = BTreeMap::new();
-        if let Some(prev) = self.record_for(k - 1) {
-            for (name, (m, _)) in &by_name {
-                let Some((input, _)) = regions(m) else {
-                    continue;
-                };
-                let mut seen: BTreeSet<String> = BTreeSet::new();
-                let mut list: Vec<Feeder> = Vec::new();
-                for op in &prev.ops {
-                    if op.machine == *name || !overlaps(op.region, input) {
-                        continue; // self-feed is no feed
-                    }
-                    for sq in &op.sequence_ids {
-                        let Some(a) = prev.asserted.get(&(op.machine.clone(), sq.clone())) else {
-                            continue;
-                        };
-                        if !live_before.contains(a) || !seen.insert(a.clone()) {
-                            continue;
-                        }
-                        let open_step = self
-                            .closed
-                            .get(a)
-                            .map(|c| c.open_step)
-                            .or_else(|| {
-                                self.open
-                                    .iter()
-                                    .find(|kl| kl.id == *a)
-                                    .map(|kl| kl.open.step)
-                            })
-                            .unwrap_or(0);
-                        list.push(Feeder {
-                            id: a.clone(),
-                            machine: op.machine.clone(),
-                            sequence: sq.clone(),
-                            open_step,
-                        });
-                    }
-                }
-                list.sort_by(|x, y| {
-                    (&x.machine, &x.sequence, x.open_step, &x.id).cmp(&(
-                        &y.machine,
-                        &y.sequence,
-                        y.open_step,
-                        &y.id,
-                    ))
-                });
-                if !list.is_empty() {
-                    fed_of.insert((*name).to_owned(), list);
-                }
-            }
+        for (name, (m, _)) in &by_name {
+            let domain = m.raw["metadata"]["domain"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            self.domains.insert((*name).to_owned(), domain);
         }
 
         // ── Boundaries, per sequence ──
@@ -1640,7 +1632,7 @@ impl Tracker {
                     sequence: String::new(),
                 };
 
-                // 1. Continuations and feedback K-lines of the previous step's closes.
+                // 1. Continuations of the previous step's windowed closes.
                 let first_new = opened.len();
                 for c in carries
                     .iter()
@@ -1650,8 +1642,6 @@ impl Tracker {
                     let mut kl = self.new_open(name, m, sid, &c.reason, &activator, k, v.commit);
                     kl.held = c.held.clone();
                     kl.continues = c.continues.clone();
-                    kl.chain = c.chain.clone();
-                    kl.fed_by = c.fed_by.clone();
                     opened.push(kl);
                 }
                 // 2. Entries: a non-initial event active before k that no K-line holds.
@@ -1717,6 +1707,7 @@ impl Tracker {
                         open_step: kl.open.step,
                         rank: kl.rank,
                         activator: kl.activator.clone(),
+                        start_held: kl.held.clone(),
                         ..Touch::default()
                     };
                     let mut next: BTreeSet<String> = BTreeSet::new();
@@ -1779,7 +1770,9 @@ impl Tracker {
                                     }
                                 }
                             }
-                            // An event with outputs stays active after it matches (a milestone).
+                            // An event with outputs that is Active after it matches (a
+                            // milestone): only when a matched event passed it Active again,
+                            // its own self-loop included (RealityEngine_CI#1028).
                             if !ev.outputs.is_empty() && is_active(e) {
                                 next.insert(e.clone());
                             }
@@ -1813,53 +1806,19 @@ impl Tracker {
                                     difference_of(ev, &m.match_algorithm, &input, in_region);
                             }
                         }
-                    } else {
-                        // fed-back: a member of its chain, downstream of this machine, fed it.
-                        let root = if is_new {
-                            kl.chain.clone()
-                        } else {
-                            self.member_of.get(&kl.id).cloned().unwrap_or_default()
-                        };
-                        let feeders: Vec<String> = match self.chains.get(&root) {
-                            Some(c) => fed_of
-                                .get(*name)
-                                .into_iter()
-                                .flatten()
-                                .filter(|f| {
-                                    self.member_of.get(&f.id) == Some(&root)
-                                        && downstream(c, name, &f.machine)
-                                })
-                                .map(|f| f.id.clone())
-                                .collect(),
-                            None => Vec::new(),
-                        };
-                        if !feeders.is_empty() {
-                            t.close_outcome = "fed-back".to_owned();
-                            t.carry = Some(next_carries.len());
-                            next_carries.push(Carry {
-                                kind: "episode".to_owned(),
-                                machine: (*name).to_owned(),
-                                sequence: sid.clone(),
-                                reason: "feedback".to_owned(),
-                                continues: String::new(),
-                                chain: String::new(),
-                                held: next.clone(),
-                                fed_by: feeders,
-                            });
-                        } else if k - kl.open.step + 1 >= kl.max_span {
-                            t.close_outcome = "windowed".to_owned();
-                            t.carry = Some(next_carries.len());
-                            next_carries.push(Carry {
-                                kind: "episode".to_owned(),
-                                machine: (*name).to_owned(),
-                                sequence: sid.clone(),
-                                reason: "continuation".to_owned(),
-                                continues: String::new(),
-                                chain: root,
-                                held: next.clone(),
-                                fed_by: Vec::new(),
-                            });
-                        }
+                    } else if k - kl.open.step + 1 >= kl.max_span {
+                        // Flow returning from another machine closes nothing: it
+                        // splices (SURFACE_SPEC "Splices", RealityEngine_CI#1103).
+                        t.close_outcome = "windowed".to_owned();
+                        t.carry = Some(next_carries.len());
+                        next_carries.push(Carry {
+                            kind: "episode".to_owned(),
+                            machine: (*name).to_owned(),
+                            sequence: sid.clone(),
+                            reason: "continuation".to_owned(),
+                            continues: String::new(),
+                            held: next.clone(),
+                        });
                     }
                     kl.held = next;
                     if !is_new && !t.close_outcome.is_empty() {
@@ -1923,6 +1882,7 @@ impl Tracker {
                         open_step: k,
                         rank: 3,
                         activator: eid.clone(),
+                        start_held: BTreeSet::from([eid.clone()]),
                         ..Touch::default()
                     };
                     if kl.path.last().is_some_and(|p| p.milestone) {
@@ -2077,40 +2037,13 @@ impl Tracker {
                     sequence: String::new(),
                     reason: "continuation".to_owned(),
                     continues: String::new(),
-                    chain: String::new(),
                     held: BTreeSet::new(),
-                    fed_by: Vec::new(),
                 });
             }
             if !is_new && !t.close_outcome.is_empty() {
                 still_open[i] = false;
             }
             touches.push(t);
-        }
-
-        // Chains of the new K-lines (reading 11), against the chains before this step.
-        for t in &touches {
-            if !t.is_new || !t.sustain_end_of.is_empty() || t.is_flow {
-                continue;
-            }
-            let reason = opened[t.open_index].reason.clone();
-            if reason == "departure" || reason == "entry" {
-                let machine = opened[t.open_index].machine.clone();
-                let sequence = opened[t.open_index].sequence.clone();
-                let fed_by: Vec<String> = fed_of
-                    .get(&machine)
-                    .into_iter()
-                    .flatten()
-                    .map(|f| f.id.clone())
-                    .collect();
-                let join = join_of(&fed_of, &self.member_of, &self.chains, &machine, &sequence);
-                let kl = &mut opened[t.open_index];
-                kl.fed_by = fed_by;
-                kl.join = join;
-            } else if reason == "continuation" {
-                let kl = &mut opened[t.open_index];
-                kl.join = kl.chain.clone();
-            }
         }
 
         self.ring.push(rec);
@@ -2166,14 +2099,13 @@ impl Tracker {
                 continue;
             }
             if t.is_flow {
-                // A flow K-line: no chain, and its machine's episodes that opened
-                // on this step, ticked already (readings 19 and 20).
+                // A flow K-line: its machine's episodes that opened on this step,
+                // ticked already (readings 19 and 20). It never splices.
                 if t.is_new {
                     let lamport = self.tick()?;
                     let kl = &mut opened[t.open_index];
                     kl.open.lamport = lamport;
                     kl.id = format!("{}:{}", self.instance, lamport);
-                    kl.chain = kl.id.clone();
                 }
                 let episodes: Vec<String> = touches[..ti]
                     .iter()
@@ -2198,40 +2130,21 @@ impl Tracker {
                 let kl = &mut opened[t.open_index];
                 kl.open.lamport = lamport;
                 kl.id = id.clone();
-                // Its chain: joined, carried on, or rooted by itself.
-                let join = kl.join.clone();
-                let (machine, sequence, reason) =
-                    (kl.machine.clone(), kl.sequence.clone(), kl.reason.clone());
-                if !join.is_empty() && self.chains.contains_key(&join) {
-                    let feeds: Vec<(String, String)> = fed_of
-                        .get(&machine)
-                        .into_iter()
-                        .flatten()
-                        .filter(|f| self.member_of.get(&f.id) == Some(&join))
-                        .map(|f| (f.machine.clone(), machine.clone()))
-                        .collect();
-                    let c = self.chains.get_mut(&join).expect("checked");
-                    c.ces.insert((machine.clone(), sequence.clone()));
-                    c.machines.insert(machine.clone());
-                    if reason != "continuation" {
-                        c.edges.extend(feeds);
-                    }
-                    opened[t.open_index].chain = join;
+            }
+            if !t.is_flow {
+                let m = by_name.get(t.machine.as_str()).map(|(m, _)| *m);
+                let kl = if t.is_new {
+                    &opened[t.open_index]
                 } else {
-                    let mut c = Chain {
-                        root_open_step: k,
-                        ..Chain::default()
-                    };
-                    c.ces.insert((machine.clone(), sequence));
-                    c.machines.insert(machine);
-                    self.chains.insert(id.clone(), c);
-                    opened[t.open_index].chain = id.clone();
-                }
-                let chain = opened[t.open_index].chain.clone();
-                self.member_of.insert(id, chain);
-            } else if self.open[t.open_index].chain.is_empty() {
-                let id = self.open[t.open_index].id.clone();
-                self.open[t.open_index].chain = self.member_of.get(&id).cloned().unwrap_or(id);
+                    &self.open[t.open_index]
+                };
+                let new = self.find_splices(m, kl, &t.start_held, k, now_index);
+                let kl = if t.is_new {
+                    &mut opened[t.open_index]
+                } else {
+                    &mut self.open[t.open_index]
+                };
+                kl.spliced.extend(new);
             }
             if t.is_new {
                 let j = opened_json(&opened[t.open_index], k);
@@ -2314,6 +2227,8 @@ impl Tracker {
                     t.sustain_through,
                     true,
                 ));
+                let splices = self.splice_records(&kl, &t.close_outcome, &close)?;
+                lines.extend(splices);
                 self.delta.closed.push(json!({
                     "id": kl.id, "outcome": t.close_outcome, "reason": Value::Null,
                     "close": { "step": k }, "difference": t.difference.clone(),
@@ -2322,9 +2237,6 @@ impl Tracker {
                 if let Some(ci) = t.carry {
                     let c = &mut next_carries[ci];
                     c.continues = kl.id.clone();
-                    if c.reason == "continuation" {
-                        c.chain = kl.chain.clone();
-                    }
                 }
             }
         }
@@ -2348,6 +2260,30 @@ impl Tracker {
                 asserted.insert((s.machine.clone(), s.sequence.clone()), s.id.clone());
             }
         }
+        // What each K-line that asserted at this step was then: a splice from it
+        // at the next step takes its open and its path through this step (it may
+        // have closed here, or be sustaining after an earlier completion).
+        let mut next_asserters = BTreeMap::new();
+        for id in asserted.values() {
+            if next_asserters.contains_key(id) {
+                continue;
+            }
+            let now = touches.iter().find_map(|t| {
+                if !t.sustain_end_of.is_empty() {
+                    return None;
+                }
+                let kl = if t.is_new {
+                    &opened[t.open_index]
+                } else {
+                    &self.open[t.open_index]
+                };
+                (kl.id == *id).then(|| (kl.open.clone(), kl.path.clone()))
+            });
+            if let Some(a) = now.or_else(|| self.asserters.get(id).cloned()) {
+                next_asserters.insert(id.clone(), a);
+            }
+        }
+        self.asserters = next_asserters;
         self.delta.asserted = asserted.clone();
         self.ring[now_index].asserted.extend(asserted);
 
@@ -2364,7 +2300,6 @@ impl Tracker {
         }
         self.open = keep;
         self.carries = next_carries;
-        self.drop_dead_chains();
 
         self.last_step = k;
         self.last_commit = v.commit;
@@ -2539,7 +2474,7 @@ impl Tracker {
             Value::Array(h.iter().map(|(d, n)| json!([d, n])).collect())
         };
         let mut rec = json!({
-            "format": "re-kline/2",
+            "format": "re-kline/3",
             "id": k.id,
             "kind": if k.kind.is_empty() { "episode" } else { k.kind.as_str() },
             "corpus": { "algorithm": "sha256/resident-declared-v1", "fingerprint": self.fingerprint },
@@ -2547,8 +2482,6 @@ impl Tracker {
             "outcome": outcome,
             "reason": reason,
             "open": open,
-            "chain": if k.chain.is_empty() { k.id.clone() } else { k.chain.clone() },
-            "fedBy": k.fed_by,
             "continues": if k.continues.is_empty() { Value::Null } else { json!(k.continues) },
             "episodes": k.episodes,
             "interest": { "rest": if k.rest < 0 { Value::Null } else { json!(k.rest) },
@@ -2614,6 +2547,8 @@ impl Tracker {
                 close.step,
                 true,
             ));
+            let splices = self.splice_records(&kl, "interrupted", &close)?;
+            lines.extend(splices);
         }
         let mut sustains = std::mem::take(&mut self.sustain);
         sustains.sort_by(|a, b| {
@@ -2624,8 +2559,7 @@ impl Tracker {
         }
         self.open.clear();
         self.carries.clear();
-        self.chains.clear();
-        self.member_of.clear();
+        self.asserters.clear();
         self.rest.clear(); // every machine's rest is the zero pair again (reading 15)
         self.persist_step(&lines)?;
         self.ring.clear();
@@ -2668,6 +2602,8 @@ impl Tracker {
                 close.step,
                 true,
             ));
+            let splices = self.splice_records(kl, "interrupted", &close)?;
+            lines.extend(splices);
         }
         let (ended, kept): (Vec<Sustain>, Vec<Sustain>) = std::mem::take(&mut self.sustain)
             .into_iter()
@@ -2677,7 +2613,6 @@ impl Tracker {
             lines.push(self.sustain_end(s)?);
         }
         self.carries.retain(|c| c.machine != machine);
-        self.drop_dead_chains();
         self.rest.remove(machine);
         self.current.remove(machine);
         self.persist_step(&lines)
@@ -2726,6 +2661,8 @@ impl Tracker {
                 close.step,
                 true,
             ));
+            let splices = self.splice_records(kl, "interrupted", &close)?;
+            lines.extend(splices);
         }
         let (ended, kept): (Vec<Sustain>, Vec<Sustain>) = std::mem::take(&mut self.sustain)
             .into_iter()
@@ -2735,7 +2672,6 @@ impl Tracker {
             lines.push(self.sustain_end(s)?);
         }
         self.carries.retain(|c| !hit(&c.machine, &c.sequence));
-        self.drop_dead_chains();
         if let Some(list) = self.current.get_mut(machine) {
             list.retain(|e| !removed.contains(&e.sequence));
         }
@@ -2756,8 +2692,7 @@ impl Tracker {
                     "input": { "offset": kl.input.0, "length": kl.input.1 },
                     "output": { "offset": kl.output.0, "length": kl.output.1 },
                     "reason": kl.reason, "rank": kl.rank, "continues": kl.continues,
-                    "chain": if kl.chain.is_empty() { kl.id.clone() } else { kl.chain.clone() },
-                    "fedBy": kl.fed_by, "maxSpan": kl.max_span, "rest": kl.rest,
+                    "splices": kl.spliced, "maxSpan": kl.max_span, "rest": kl.rest,
                     "restIn": kl.rest_in.iter().map(|(i, x)| json!([i, x])).collect::<Vec<_>>(),
                     "restOut": kl.rest_out.iter().map(|(i, x)| json!([i, x])).collect::<Vec<_>>(),
                     "histIsre": kl.hist_isre.iter().map(|(d, n)| json!([d, n])).collect::<Vec<_>>(),
@@ -2823,13 +2758,7 @@ impl Tracker {
                 // re-kline/2's window state; a re-kline-open/1 checkpoint has none.
                 reason: o["reason"].as_str().unwrap_or("departure").to_owned(),
                 continues: o["continues"].as_str().unwrap_or_default().to_owned(),
-                chain: o["chain"].as_str().unwrap_or_default().to_owned(),
-                fed_by: o["fedBy"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|x| x.as_str().map(str::to_owned))
-                    .collect(),
+                spliced: o["splices"].as_array().cloned().unwrap_or_default(),
                 max_span: o["maxSpan"].as_i64().unwrap_or(MAX_SPAN_DEFAULT as i64),
                 rest: o["rest"].as_i64().unwrap_or(-1),
                 hist_isre: o["histIsre"]
@@ -2870,6 +2799,8 @@ impl Tracker {
             );
             rec["activeAfter"] = o["focalActiveAfter"].clone();
             lines.push(rec);
+            let splices = self.splice_records(&kl, "interrupted", &close)?;
+            lines.extend(splices);
         }
         for s in cp["sustain"].as_array().into_iter().flatten() {
             let id = s["id"].as_str().unwrap_or_default();
@@ -2895,8 +2826,7 @@ impl Tracker {
         self.open.clear();
         self.sustain.clear();
         self.carries.clear();
-        self.chains.clear();
-        self.member_of.clear();
+        self.asserters.clear();
         self.baseline_set = false;
         self.rest.clear();
         self.closed.clear();
@@ -2965,7 +2895,7 @@ impl Tracker {
         )
     }
 
-    /// GET /api/klines with re-kline/2's filters (kind, openReason, chain).
+    /// GET /api/klines with re-kline/2's filters (kind, openReason).
     pub(crate) fn list_filtered(&self, f: &ListFilter, since: u64, limit: usize) -> Value {
         let limit = if limit == 0 { 100 } else { limit }.clamp(1, 1000);
         let sel: Vec<&Meta> = self
@@ -2978,7 +2908,6 @@ impl Tracker {
             .filter(|m| f.sequence.is_none_or(|x| m.sequence == x))
             .filter(|m| f.kind.is_none_or(|x| m.kind == x))
             .filter(|m| f.open_reason.is_none_or(|x| m.open_reason == x))
-            .filter(|m| f.chain.is_none_or(|x| m.chain == x))
             .collect();
         // A page holds whole commits: it stops before the commit that would
         // cross `limit`, unless that commit is the page's first.
@@ -3014,7 +2943,7 @@ impl Tracker {
         self.store.stats(&self.controls)
     }
 
-    /// A `re-kline-bundle/2` (or /1 for stored /1 records): JSON Lines, header first. Marks the segments it
+    /// A `re-kline-bundle/3` (or /1, /2 for stored /1, /2 records): JSON Lines, header first. Marks the segments it
     /// covered as exported.
     pub(crate) fn export_bundle(
         &mut self,
@@ -3051,6 +2980,11 @@ impl Tracker {
             segments.insert(m.segment.clone());
         }
         let v1 = format == "re-kline/1";
+        let bundle_format = match format.as_str() {
+            "re-kline/1" => "re-kline-bundle/1",
+            "re-kline/2" => "re-kline-bundle/2",
+            _ => "re-kline-bundle/3",
+        };
         let mut controls = json!({
             "klineCapture": self.controls.capture,
             "klineFeedbackHops": self.controls.feedback_hops,
@@ -3062,7 +2996,7 @@ impl Tracker {
             controls["klineQuietSteps"] = json!(self.controls.quiet_steps);
         }
         let header = json!({
-            "format": if v1 { "re-kline-bundle/1" } else { "re-kline-bundle/2" },
+            "format": bundle_format,
             "source": { "instance": self.instance },
             "corpus": { "algorithm": "sha256/resident-declared-v1", "fingerprint": self.fingerprint },
             "controls": controls,
