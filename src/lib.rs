@@ -1993,7 +1993,8 @@ impl Engine {
                         kline_failed(&mut self.klines, &error);
                     } else {
                         // Mid-drive: the paths in flight open `entry` K-lines.
-                        self.klines.set_baseline(&self.machines);
+                        self.klines
+                            .set_baseline(&self.machines, self.held_snapshot());
                     }
                 } else if !on {
                     self.klines.controls.capture = false;
@@ -2609,6 +2610,7 @@ impl Engine {
             isre,
             osre,
             ops,
+            held: self.held_snapshot(),
             fingerprint: self.corpus_fingerprint.clone(),
         };
         if let Err(error) = self.klines.on_step(&view) {
@@ -4226,6 +4228,41 @@ mod tests {
     }
 
     /// SURFACE_SPEC "Windows", phase 1, the cases C++ `tests/kline_tests.cpp`
+    /// re-kline/4 (RealityEngine_CI#1134): a K-line records the held output
+    /// regions before it opened, the case C++ tests/kline_tests.cpp "heldBefore" covers.
+    #[tokio::test]
+    async fn kline_held_before() {
+        let app = app(Engine::new(32));
+        let m = kl_machine(
+            "One",
+            (0, 2),
+            (2, 1),
+            vec![kl_event("o0", &[1, 1], true, &[], &[1])],
+        );
+        let (status, body) = send(&app, "POST", "/api/machines", Some(m)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, _) = send(
+            &app,
+            "PUT",
+            "/api/engine/config/klineCapture",
+            Some(json!({"value": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        // 0: presents into [2,3), single-shot; 1: the region is held, its cell -1;
+        // 2: a new K-line, opened over the held region.
+        kl_drive(&app, &[&[(0, 1.0), (1, 1.0)], &[], &[(0, 1.0), (1, 1.0)]]).await;
+        let recs = kl_records(&app).await;
+        let first = kl_find(&recs, "One", "outcome", "completed", 0).expect("the first completes");
+        assert_eq!(first["heldBefore"], json!([]));
+        let second =
+            kl_find(&recs, "One", "outcome", "completed", 2).expect("the second completes");
+        assert_eq!(
+            second["heldBefore"],
+            json!([{"machine": "One", "region": {"offset": 2, "length": 1}, "latched": []}])
+        );
+    }
+
     /// covers (RealityEngine_CI#911).
     #[tokio::test]
     async fn kline_windows_phase_one() {
@@ -4271,7 +4308,7 @@ mod tests {
         .await;
         let recs = kl_records(&app).await;
         let c = kl_find(&recs, "Loop", "outcome", "completed", 0).expect("the loop completes");
-        assert_eq!(c["format"], "re-kline/3");
+        assert_eq!(c["format"], "re-kline/4");
         assert_eq!(kl_word(c), ["a@0", "b@1x2", "a@3", "c@4"]);
         assert!(
             c.get("chain").is_none(),
@@ -4377,7 +4414,7 @@ mod tests {
             assert_ne!(r["open"]["reason"], "feedback", "nothing opens on feedback");
         }
         let xy = kl_splice(&recs, &x["id"], &y["id"]).expect("X splices into Y");
-        assert_eq!(xy["format"], "re-kline/3");
+        assert_eq!(xy["format"], "re-kline/4");
         assert_eq!(xy["outcome"], "completed");
         assert_eq!(xy["splice"]["step"], json!(2));
         assert_eq!(kline::jcs(&xy["splice"]["cells"]), "[[2,1]]");
@@ -4737,7 +4774,7 @@ mod tests {
         let text = String::from_utf8(bytes.to_vec()).unwrap();
         let (header, records) = text.split_once('\n').unwrap();
         let header: Value = serde_json::from_str(header).unwrap();
-        assert_eq!(header["format"], "re-kline-bundle/3");
+        assert_eq!(header["format"], "re-kline-bundle/4");
         assert_eq!(header["controls"]["klineMaxSpan"], json!(256));
         assert_eq!(
             header["sha256"],

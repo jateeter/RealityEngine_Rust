@@ -208,6 +208,8 @@ pub(crate) struct StepView<'a> {
     pub(crate) isre: &'a TrajectoryEntry,
     pub(crate) osre: &'a TrajectoryEntry,
     pub(crate) ops: Vec<Op>,
+    /// The held output regions after this step (re-kline/4, RealityEngine_CI#1134).
+    pub(crate) held: Vec<crate::snapshot::Held>,
     pub(crate) fingerprint: String,
 }
 
@@ -509,7 +511,7 @@ impl Store {
             return; // an unparseable line inside a segment is not a record
         };
         match j["format"].as_str() {
-            Some(f @ ("re-kline/1" | "re-kline/2" | "re-kline/3")) => {
+            Some(f @ ("re-kline/1" | "re-kline/2" | "re-kline/3" | "re-kline/4")) => {
                 let v2 = f != "re-kline/1";
                 if let Some(seg) = self.segments.iter_mut().find(|s| s.name == segment)
                     && seg.format.is_empty()
@@ -628,7 +630,9 @@ impl Store {
         let format = lines
             .iter()
             .filter_map(|l| l["format"].as_str())
-            .find(|f| *f == "re-kline/1" || *f == "re-kline/2" || *f == "re-kline/3")
+            .find(|f| {
+                *f == "re-kline/1" || *f == "re-kline/2" || *f == "re-kline/3" || *f == "re-kline/4"
+            })
             .unwrap_or_default()
             .to_owned();
         let si = self.active_segment(fingerprint, commit, &format)?;
@@ -950,6 +954,7 @@ struct Open {
     /// when the ring is gone (a shutdown).
     focal_pairs: Vec<Value>,
     focal_active_before: Value,
+    focal_held_before: Value,
     input: Region,
     output: Region,
     // re-kline/2 (SURFACE_SPEC "Windows", "Readings that pin the rules")
@@ -1121,6 +1126,8 @@ struct StepRecord {
     asserted: BTreeMap<(String, String), String>,
     /// machine -> (input, output) regions, as they stood
     regions: BTreeMap<String, (Region, Option<Region>)>,
+    /// The held output regions after this step (#1134).
+    held: Vec<crate::snapshot::Held>,
 }
 
 #[derive(Default)]
@@ -1171,6 +1178,8 @@ pub(crate) struct Tracker {
     closed: BTreeMap<String, Closed>,
     ring: Vec<StepRecord>,
     baseline: BTreeMap<String, Vec<ActiveEntry>>,
+    /// The held output regions before `ring[0]` (#1134).
+    baseline_held: Vec<crate::snapshot::Held>,
     current: BTreeMap<String, Vec<ActiveEntry>>,
     carries: Vec<Carry>,
     /// What each K-line that asserted at the last step was then: its open and path.
@@ -1234,6 +1243,7 @@ impl Default for Tracker {
             closed: BTreeMap::new(),
             ring: Vec::new(),
             baseline: BTreeMap::new(),
+            baseline_held: Vec::new(),
             current: BTreeMap::new(),
             carries: Vec::new(),
             asserters: BTreeMap::new(),
@@ -1309,11 +1319,33 @@ impl Tracker {
         self.baseline.get(machine).cloned().unwrap_or_default()
     }
 
+    /// The held regions of `machines` after `step`: the newest ring record at or
+    /// before it, else the state before the ring, as `heldBefore` (#1134).
+    fn held_at(&self, machines: &BTreeSet<String>, step: i64) -> Value {
+        let held = self
+            .ring
+            .iter()
+            .rev()
+            .find(|r| r.step <= step)
+            .map_or(&self.baseline_held, |r| &r.held);
+        let scoped: Vec<crate::snapshot::Held> = held
+            .iter()
+            .filter(|h| machines.contains(&h.machine))
+            .cloned()
+            .collect();
+        crate::snapshot::held_json(&scoped)
+    }
+
     /// The active lists capture starts from, read from the running machines
     /// when capture starts mid-drive and after a restore, so a path already in
     /// flight opens an `entry` K-line (SURFACE_SPEC "Windows", openings).
-    pub(crate) fn set_baseline(&mut self, machines: &BTreeMap<String, Machine>) {
+    pub(crate) fn set_baseline(
+        &mut self,
+        machines: &BTreeMap<String, Machine>,
+        held: Vec<crate::snapshot::Held>,
+    ) {
         self.baseline.clear();
+        self.baseline_held = held;
         self.current.clear();
         for m in machines.values() {
             self.baseline.insert(m.name.clone(), actives_of(m));
@@ -1449,7 +1481,7 @@ impl Tracker {
             );
             let lamport = self.tick()?;
             out.push(json!({
-                "format": "re-kline/3",
+                "format": "re-kline/4",
                 "id": format!("{}:{}", self.instance, lamport),
                 "kind": "splice",
                 "corpus": { "algorithm": "sha256/resident-declared-v1", "fingerprint": self.fingerprint },
@@ -1508,6 +1540,7 @@ impl Tracker {
             kl.rest_out = cells_in(&r.osre, output);
         }
         kl.focal_active_before = actives_json(self.active_at(name, k - 1));
+        kl.focal_held_before = self.held_at(&BTreeSet::from([name.to_owned()]), k - 1);
         kl
     }
 
@@ -1544,6 +1577,7 @@ impl Tracker {
             changed: BTreeMap::new(),
             asserted: BTreeMap::new(),
             regions: BTreeMap::new(),
+            held: v.held.clone(),
         };
         let mut before_of: BTreeMap<String, Vec<ActiveEntry>> = BTreeMap::new();
         for (name, (m, _)) in &by_name {
@@ -2332,6 +2366,10 @@ impl Tracker {
         if active_before.is_null() {
             active_before = json!([]);
         }
+        let mut held_before = k.focal_held_before.clone();
+        if held_before.is_null() {
+            held_before = json!([]);
+        }
         let mut active_after = json!([]);
         let mut shared: Vec<Value> = Vec::new();
 
@@ -2462,6 +2500,7 @@ impl Tracker {
                 after.extend(self.active_at(name, close.step));
             }
             active_before = actives_json(before);
+            held_before = self.held_at(&scope.iter().cloned().collect(), k.open.step - 1);
             active_after = actives_json(after);
         } else {
             truncated = true; // the ring did not survive: scope is the focal machine alone
@@ -2478,7 +2517,7 @@ impl Tracker {
             Value::Array(h.iter().map(|(d, n)| json!([d, n])).collect())
         };
         let mut rec = json!({
-            "format": "re-kline/3",
+            "format": "re-kline/4",
             "id": k.id,
             "kind": if k.kind.is_empty() { "episode" } else { k.kind.as_str() },
             "corpus": { "algorithm": "sha256/resident-declared-v1", "fingerprint": self.fingerprint },
@@ -2502,6 +2541,7 @@ impl Tracker {
             "feedbackTruncated": truncated,
             "sharedCells": shared,
             "activeBefore": active_before,
+            "heldBefore": held_before,
             "activeAfter": active_after,
             "pairs": pairs,
             "outputs": { "outputVector": null, "mergedOutputVector": null },
@@ -2568,6 +2608,7 @@ impl Tracker {
         self.persist_step(&lines)?;
         self.ring.clear();
         self.baseline.clear();
+        self.baseline_held.clear();
         self.current.clear();
         self.baseline_set = false;
         self.last_step = -1;
@@ -2692,6 +2733,7 @@ impl Tracker {
                     "open": kl.open.json(), "held": kl.held, "path": kl.path.iter().map(PathEntry::json).collect::<Vec<_>>(),
                     "refusedBy": kl.refused_by, "focalPairs": kl.focal_pairs,
                     "focalActiveBefore": if kl.focal_active_before.is_null() { json!([]) } else { kl.focal_active_before.clone() },
+                    "focalHeldBefore": if kl.focal_held_before.is_null() { json!([]) } else { kl.focal_held_before.clone() },
                     "focalActiveAfter": actives_json(self.current.get(&kl.machine).cloned().unwrap_or_default()),
                     "input": { "offset": kl.input.0, "length": kl.input.1 },
                     "output": { "offset": kl.output.0, "length": kl.output.1 },
@@ -2759,6 +2801,8 @@ impl Tracker {
                     .collect(),
                 focal_pairs: o["focalPairs"].as_array().cloned().unwrap_or_default(),
                 focal_active_before: o["focalActiveBefore"].clone(),
+                // None in a checkpoint written before re-kline/4 (#1134).
+                focal_held_before: o["focalHeldBefore"].clone(),
                 // re-kline/2's window state; a re-kline-open/1 checkpoint has none.
                 reason: o["reason"].as_str().unwrap_or("departure").to_owned(),
                 continues: o["continues"].as_str().unwrap_or_default().to_owned(),
@@ -2836,6 +2880,7 @@ impl Tracker {
         self.closed.clear();
         self.ring.clear();
         self.baseline.clear();
+        self.baseline_held.clear();
         self.current.clear();
         self.last_step = -1;
         self.controls.capture = true;
@@ -2852,6 +2897,7 @@ impl Tracker {
             for (name, list) in front.changed {
                 self.baseline.insert(name, list);
             }
+            self.baseline_held = front.held;
         }
         // Closed K-lines are needed while their span is in the ring.
         self.closed.retain(|_, c| c.close_step >= keep_from - 1);
@@ -2947,7 +2993,7 @@ impl Tracker {
         self.store.stats(&self.controls)
     }
 
-    /// A `re-kline-bundle/3` (or /1, /2 for stored /1, /2 records): JSON Lines, header first. Marks the segments it
+    /// A `re-kline-bundle/4` (or /1-/3 for stored /1-/3 records): JSON Lines, header first. Marks the segments it
     /// covered as exported.
     pub(crate) fn export_bundle(
         &mut self,
@@ -2987,7 +3033,8 @@ impl Tracker {
         let bundle_format = match format.as_str() {
             "re-kline/1" => "re-kline-bundle/1",
             "re-kline/2" => "re-kline-bundle/2",
-            _ => "re-kline-bundle/3",
+            "re-kline/3" => "re-kline-bundle/3",
+            _ => "re-kline-bundle/4",
         };
         let mut controls = json!({
             "klineCapture": self.controls.capture,
