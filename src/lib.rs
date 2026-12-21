@@ -2845,7 +2845,6 @@ async fn klines_list(
         sequence: get("sequence"),
         kind: get("kind"),
         open_reason: get("openReason"),
-        chain: get("chain"),
     };
     Ok(Json(state.klines.list_filtered(
         &filter,
@@ -4108,7 +4107,11 @@ mod tests {
     fn kl_event(id: &str, values: &[i64], initial: bool, next: &[&str], out: &[i64]) -> Value {
         let mut e = json!({
             "id": id,
-            "elements": values.iter().map(|v| json!({ "value": v, "threshold": 0.5 })).collect::<Vec<_>>(),
+            // A don't-care is a bare {"value":-1}: a threshold beside it is refused.
+            "elements": values
+                .iter()
+                .map(|v| if *v == -1 { json!({ "value": -1 }) } else { json!({ "value": v, "threshold": 0.5 }) })
+                .collect::<Vec<_>>(),
             "isInitial": initial,
         });
         if !next.is_empty() {
@@ -4127,6 +4130,15 @@ mod tests {
                                    "output": { "offset": output.0, "length": output.1 } },
             "sequences": [{ "id": "seq", "name": "seq", "events": events }],
         }})
+    }
+
+    /// The splice from K-line `from` into K-line `into` (SURFACE_SPEC "Splices").
+    fn kl_splice<'a>(recs: &'a [Value], from: &Value, into: &Value) -> Option<&'a Value> {
+        recs.iter().find(|r| {
+            r["kind"] == "splice"
+                && r["splice"]["from"]["kline"] == *from
+                && r["splice"]["into"]["kline"] == *into
+        })
     }
 
     async fn kl_drive(app: &Router, steps: &[&[(usize, f64)]]) {
@@ -4156,7 +4168,8 @@ mod tests {
         open_step: i64,
     ) -> Option<&'a Value> {
         recs.iter().find(|r| {
-            r["focal"]["machine"] == machine
+            r["kind"] != "splice"
+                && r["focal"]["machine"] == machine
                 && (if key == "reason" {
                     &r["open"]["reason"]
                 } else {
@@ -4229,9 +4242,12 @@ mod tests {
         .await;
         let recs = kl_records(&app).await;
         let c = kl_find(&recs, "Loop", "outcome", "completed", 0).expect("the loop completes");
-        assert_eq!(c["format"], "re-kline/2");
+        assert_eq!(c["format"], "re-kline/3");
         assert_eq!(kl_word(c), ["a@0", "b@1x2", "a@3", "c@4"]);
-        assert_eq!(c["chain"], c["id"]);
+        assert!(
+            c.get("chain").is_none(),
+            "chain is retired (RealityEngine_CI#1103)"
+        );
         assert_eq!(c["window"], json!({ "maxSpan": 256, "quietSteps": null }));
         assert!(c["interest"]["rest"].is_null());
         assert_eq!(recs.len(), 1, "no other K-line: {recs:?}");
@@ -4267,7 +4283,6 @@ mod tests {
         assert_eq!(w["window"]["maxSpan"], json!(3));
         assert_eq!(c["outcome"], "completed");
         assert_eq!(c["continues"], w["id"]);
-        assert_eq!(c["chain"], w["chain"]);
         assert_eq!(c["activeBefore"], w["activeAfter"]);
         assert_eq!(c["window"]["maxSpan"], json!(100));
         assert_eq!(c["interest"]["rest"], json!(2));
@@ -4288,7 +4303,7 @@ mod tests {
             .expect("an entry K-line");
         assert_eq!(e["outcome"], "completed", "{e}");
 
-        // Chains: RS1 feeds RS2; RS2 feeds back into RS1.
+        // Splices: RS1 into RS2, and RS2 back into RS1 (RealityEngine_CI#1103).
         let app = app_with_machines(vec![
             kl_machine(
                 "RS1",
@@ -4315,30 +4330,126 @@ mod tests {
         kl_drive(
             &app,
             &[
-                &[(0, 1.0)],
-                &[(0, 1.0)],
-                &[(0, 1.0), (2, 1.0)],
-                &[(0, 1.0), (2, 1.0)],
-                &[(0, 1.0), (2, 1.0)],
-                &[(0, 1.0), (2, 1.0)],
-                &[(1, 1.0)],
+                &[(0, 1.0)],           // 0: RS1 departs (X)
+                &[(0, 1.0)],           // 1: X's milestone b writes cell 2 = 1
+                &[(0, 1.0), (2, 1.0)], // 2: RS2 departs on a2 (Y): X splices into Y
+                &[(0, 1.0), (2, 1.0)], // 3: Y completes on b2, writing cell 1 = 1
+                &[(1, 1.0)],           // 4: X's c reads cell 1: Y splices into X
             ],
         )
         .await;
         let recs = kl_records(&app).await;
-        let x = kl_find(&recs, "RS1", "outcome", "fed-back", 0).expect("RS1 fed-back");
+        let x = kl_find(&recs, "RS1", "outcome", "completed", 0).expect("RS1 completes");
         let y = kl_find(&recs, "RS2", "outcome", "completed", 2).expect("RS2 completes");
-        let z = kl_find(&recs, "RS1", "reason", "feedback", 5).expect("a feedback K-line");
         assert_eq!(x["close"]["step"], json!(4));
-        assert_eq!(y["chain"], x["id"]);
-        assert_eq!(y["fedBy"], json!([x["id"]]));
-        // z holds b at step 5; b no longer stays Active by matching
-        // (RealityEngine_CI#1028), so the c at step 6 belongs to an earlier
-        // K-line's path and z is subsumed.
-        assert_eq!(z["outcome"], "subsumed");
-        assert_eq!(z["continues"], x["id"]);
-        assert_eq!(z["chain"], z["id"]);
-        assert_eq!(z["fedBy"], json!([y["id"]]));
+        assert_eq!(y["close"]["step"], json!(3));
+        for r in &recs {
+            assert_ne!(r["outcome"], "fed-back", "nothing closes fed-back");
+            assert_ne!(r["open"]["reason"], "feedback", "nothing opens on feedback");
+        }
+        let xy = kl_splice(&recs, &x["id"], &y["id"]).expect("X splices into Y");
+        assert_eq!(xy["format"], "re-kline/3");
+        assert_eq!(xy["outcome"], "completed");
+        assert_eq!(xy["splice"]["step"], json!(2));
+        assert_eq!(kline::jcs(&xy["splice"]["cells"]), "[[2,1]]");
+        assert_eq!(xy["open"]["step"], json!(0));
+        assert_eq!(xy["open"]["reason"], "splice");
+        assert_eq!(xy["close"]["step"], json!(3));
+        assert_eq!(kl_word(xy), ["a@0", "b@1", "a2@2", "b2@3"]);
+        assert_eq!(xy["focal"]["machine"], "RS2");
+        assert_eq!(xy["splice"]["change"], "machine");
+        assert_eq!(xy["splice"]["from"]["machine"], "RS1");
+        assert_eq!(xy["splice"]["into"]["machine"], "RS2");
+        assert!(
+            xy["splice"]["from"]["domain"].is_null() && xy["splice"]["into"]["domain"].is_null()
+        );
+        let yx = kl_splice(&recs, &y["id"], &x["id"]).expect("Y splices back into X");
+        assert_eq!(yx["splice"]["step"], json!(4));
+        assert_eq!(kline::jcs(&yx["splice"]["cells"]), "[[1,1]]");
+        assert_eq!(kl_word(yx), ["a2@2", "b2@3", "c@4"]);
+        assert_eq!(yx["open"]["step"], json!(2));
+        assert_eq!(yx["close"]["step"], json!(4));
+        // The splices mutated neither.
+        assert!(x.get("splice").is_none() && y.get("splice").is_none());
+        assert_eq!(kl_word(x).first().map(String::as_str), Some("a@0"));
+        assert_eq!(kl_word(x).last().map(String::as_str), Some("c@4"));
+
+        // The machine change at the splice point (owner, 2026-12-20): sequence.
+        let two = json!({ "version": "1.0.0", "machine": {
+            "name": "Two", "description": "kline test", "metadata": { "domain": "alpha" },
+            "arbiterRule": "PASSTHROUGH", "matchAlgorithm": "gte",
+            "perceptualMapping": { "input": { "offset": 10, "length": 2 }, "output": { "offset": 11, "length": 1 } },
+            "sequences": [
+                { "id": "p", "name": "p", "events": [
+                    kl_event("p1", &[1, -1], true, &["p2"], &[]), kl_event("p2", &[1, -1], false, &[], &[1]) ] },
+                { "id": "q", "name": "q", "events": [
+                    kl_event("q1", &[-1, 1], true, &["q2"], &[]), kl_event("q2", &[-1, 1], false, &[], &[1]) ] },
+            ],
+        }});
+        let app = app_with_machines(vec![two]).await;
+        on(&app, "klineCapture", json!(true)).await;
+        kl_drive(
+            &app,
+            &[&[(10, 1.0)], &[(10, 1.0)], &[(11, 1.0)], &[(11, 1.0)]],
+        )
+        .await;
+        let recs = kl_records(&app).await;
+        let pk = kl_find(&recs, "Two", "outcome", "completed", 0).expect("P completes");
+        let qk = kl_find(&recs, "Two", "outcome", "completed", 2).expect("Q completes");
+        let sp = kl_splice(&recs, &pk["id"], &qk["id"])
+            .expect("a splice between two CESs of one machine");
+        assert_eq!(sp["splice"]["change"], "sequence");
+        assert_eq!(sp["splice"]["from"]["sequence"], "p");
+        assert_eq!(sp["splice"]["into"]["sequence"], "q");
+        assert_eq!(sp["splice"]["from"]["domain"], "alpha");
+        assert_eq!(sp["splice"]["into"]["domain"], "alpha");
+        assert_eq!(kl_word(sp), ["p1@0", "p2@1", "q1@2", "q2@3"]);
+
+        // Domain.
+        let with_domain = |mut m: Value, d: &str| {
+            m["machine"]["metadata"] = json!({ "domain": d });
+            m
+        };
+        let app = app_with_machines(vec![
+            with_domain(
+                kl_machine(
+                    "D1",
+                    (20, 1),
+                    (21, 1),
+                    vec![
+                        kl_event("d1a", &[1], true, &["d1b"], &[]),
+                        kl_event("d1b", &[1], false, &[], &[1]),
+                    ],
+                ),
+                "alpha",
+            ),
+            with_domain(
+                kl_machine(
+                    "D2",
+                    (21, 1),
+                    (22, 1),
+                    vec![
+                        kl_event("d2a", &[1], true, &["d2b"], &[]),
+                        kl_event("d2b", &[1], false, &[], &[1]),
+                    ],
+                ),
+                "beta",
+            ),
+        ])
+        .await;
+        on(&app, "klineCapture", json!(true)).await;
+        kl_drive(
+            &app,
+            &[&[(20, 1.0)], &[(20, 1.0)], &[(21, 1.0)], &[(21, 1.0)]],
+        )
+        .await;
+        let recs = kl_records(&app).await;
+        let a = kl_find(&recs, "D1", "outcome", "completed", 0).expect("D1 completes");
+        let b = kl_find(&recs, "D2", "outcome", "completed", 2).expect("D2 completes");
+        let sp = kl_splice(&recs, &a["id"], &b["id"]).expect("D1 splices into D2");
+        assert_eq!(sp["splice"]["change"], "domain");
+        assert_eq!(sp["splice"]["from"]["domain"], "alpha");
+        assert_eq!(sp["splice"]["into"]["domain"], "beta");
 
         // Self-feed: one member, one run.
         let app = app_with_machines(vec![kl_machine(
@@ -4367,7 +4478,10 @@ mod tests {
         let recs = kl_records(&app).await;
         let s = kl_find(&recs, "Self", "outcome", "completed", 0).expect("self-feed completes");
         assert_eq!(kl_word(s), ["s1@0", "s2@1x3", "s3@4"]);
-        assert_eq!(s["fedBy"], json!([]));
+        assert!(
+            recs.iter().all(|r| r["kind"] != "splice"),
+            "self-feed never splices"
+        );
         assert_eq!(recs.len(), 1);
 
         // CESs that are not disjoint: 422, nothing interned.
@@ -4594,7 +4708,7 @@ mod tests {
         let text = String::from_utf8(bytes.to_vec()).unwrap();
         let (header, records) = text.split_once('\n').unwrap();
         let header: Value = serde_json::from_str(header).unwrap();
-        assert_eq!(header["format"], "re-kline-bundle/2");
+        assert_eq!(header["format"], "re-kline-bundle/3");
         assert_eq!(header["controls"]["klineMaxSpan"], json!(256));
         assert_eq!(
             header["sha256"],
