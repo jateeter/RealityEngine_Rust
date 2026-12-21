@@ -962,9 +962,21 @@ impl Machine {
             _ => !all_outputs.is_empty(),
         };
         let picked = if has_output {
+            let asserted_outputs: Vec<Value> = all_outputs
+                .iter()
+                .map(|(_, source, prov)| {
+                    json!({
+                        "outputVectorId": source.id,
+                        "vector": source.vector,
+                        "provenance": prov,
+                    })
+                })
+                .collect();
             all_outputs.first().map(|(_, output, provenance)| {
                 // The pick is a new output, minted per transition, as every
-                // engine mints it; `sources` names the outputs it came from.
+                // engine mints it; `sources` names the outputs it came from and
+                // `assertedOutputs` preserves every asserting member's vector
+                // and provenance in canonical fold order (Machines#164 Reading 2).
                 json!({
                     "id": format!("machine-output-{}", new_machine_id().trim_start_matches("machine-")),
                     "vector": output.vector,
@@ -975,6 +987,7 @@ impl Machine {
                     },
                     "timestamp": timestamp,
                     "provenance": provenance,
+                    "assertedOutputs": asserted_outputs,
                 })
             })
         } else {
@@ -2443,11 +2456,23 @@ impl Engine {
                     return None;
                 }
                 // SURFACE_SPEC.md, "POST /api/engine/process": outputs =
-                // [r.machineOutput for r in results if r.machineOutput]. One
-                // arbitrated output per machine that fired, the output itself;
-                // the per-machine detail stays on POST /api/machines/:id/process.
+                // [{ **r.machineOutput, "mergedOutput": r.mergedOutput } for r in results if r.machineOutput].
+                // One arbitrated output per machine that fired, carrying both
+                // `assertedOutputs` (every firing member) and `mergedOutput`
+                // (RealityEngine_Machines#164 Reading 2).
                 let mut result = machine.present(machine_input, coverage);
-                Some(result.get_mut("machineOutput")?.take()).filter(|output| !output.is_null())
+                let mut output = result.get_mut("machineOutput")?.take();
+                if output.is_null() {
+                    return None;
+                }
+                let merged = result
+                    .get_mut("mergedOutput")
+                    .map(Value::take)
+                    .unwrap_or(Value::Null);
+                if let Some(obj) = output.as_object_mut() {
+                    obj.insert("mergedOutput".to_string(), merged);
+                }
+                Some(output)
             })
             .collect();
         let result = json!({
@@ -3816,14 +3841,18 @@ mod tests {
         assert_eq!(fired.len(), 1);
         let output = &fired[0];
         assert_eq!(output["vector"], json!([1]));
+        assert_eq!(output["mergedOutput"], json!([1]));
         assert_eq!(output["metadata"]["sources"], json!(["out"]));
         assert!(output["provenance"].is_array(), "{output}");
-        for wrapper_key in [
-            "machineId",
-            "machineOutput",
-            "mergedOutput",
-            "sequenceResults",
-        ] {
+        assert_eq!(
+            output["assertedOutputs"],
+            json!([{
+                "outputVectorId": "out",
+                "vector": [1],
+                "provenance": output["provenance"],
+            }])
+        );
+        for wrapper_key in ["machineId", "machineOutput", "sequenceResults"] {
             assert!(
                 output.get(wrapper_key).is_none(),
                 "{wrapper_key} in {output}"
