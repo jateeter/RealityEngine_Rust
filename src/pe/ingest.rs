@@ -93,6 +93,17 @@ pub(crate) async fn completion(State(pe): State<SharedPe>, body: Bytes) -> Respo
 /// C++ `ingest_completion`: the route's body once it is an object, and the
 /// path an integration's dispatch commits its result through.
 pub(crate) async fn ingest_completion(pe: &SharedPe, body: &Value) -> (StatusCode, Value) {
+    let routed = match super::clone_composition::completion(pe, body).await {
+        Ok(b) => b,
+        Err((status, e)) => {
+            return (
+                StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+                json!({"error":e}),
+            );
+        }
+    };
+    let body = &routed;
+
     let config = match config(pe) {
         Ok(config) => config,
         Err((status, Json(reply))) => return (status, reply),

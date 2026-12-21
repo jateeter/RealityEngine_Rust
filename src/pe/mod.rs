@@ -26,6 +26,7 @@ use std::sync::atomic::AtomicU64;
 mod a2a;
 mod adapters;
 mod client;
+mod clone_composition;
 mod dispatch;
 mod ingest;
 mod integrations;
@@ -53,6 +54,8 @@ pub(crate) fn participant_clock() -> &'static Arc<crate::instance_clock::Instanc
 }
 
 pub struct PerceptionEngine {
+    clone_previous: Vec<clone_composition::Allocation>,
+    clone_definitions: BTreeMap<String, Vec<Value>>,
     /// (lamport, commit) at the newest completed push: a push is the PE's commit.
     last_push_clock: (u64, u64),
     dimension: usize,
@@ -106,6 +109,8 @@ pub struct PerceptionEngine {
 impl PerceptionEngine {
     pub fn new(dimension: usize) -> Self {
         Self {
+            clone_previous: Vec::new(),
+            clone_definitions: BTreeMap::new(),
             last_push_clock: (0, 0),
             dimension,
             global_step: 0,

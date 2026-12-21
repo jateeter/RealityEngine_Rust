@@ -1430,6 +1430,28 @@ pub(crate) async fn perceive(
     let flag = |key: &str, default: bool| body[key].as_bool().unwrap_or(default);
 
     let mut state = engine.write().map_err(|_| error_response(lock_error()))?;
+    if let Some(snapshot) = body.get("cloneGenerations") {
+        let Some(g) = snapshot.as_object() else {
+            return Err(error_response(EngineError {
+                status: StatusCode::BAD_REQUEST,
+                message: "invalid clone generation snapshot".into(),
+            }));
+        };
+        let live = state.clone_space.live();
+        if g.len() != live.len()
+            || live.iter().any(|c| {
+                g.get(c["cloneId"].as_str().unwrap_or(""))
+                    .and_then(Value::as_f64)
+                    != c["generation"].as_f64()
+            })
+        {
+            return Err(error_response(EngineError {
+                status: StatusCode::CONFLICT,
+                message: "stale clone generation snapshot".into(),
+            }));
+        }
+    }
+
     // The configured defaults; a request's own flag overrides one for that
     // call. `compact` omits exactly machineResults.
     let defaults = &state.steps.controls;
