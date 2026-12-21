@@ -283,10 +283,16 @@ async fn execute(pe: &SharedPe, include_machine_results: bool, only: &Value) -> 
 /// C++ `execute_push`: one transition, and the reply trimmed to what the
 /// caller asked to see.
 async fn transition(pe: &SharedPe, include_machine_results: bool, only: &Value) -> Value {
+    let clones = match super::clone_composition::read(pe, true).await {
+        Ok(cs) => cs,
+        Err((_, e)) => return failure(pe, e),
+    };
+
     let (vector, match_algorithm, re_url, isre) = {
         let Ok(mut state) = pe.write() else {
             return failure(pe, lock_error().message);
         };
+        super::clone_composition::prepare(&mut state, &clones);
         let vector = state.assemble();
         state.record_contention();
         // The step's ISRE composition, taken from the assembly just resolved
@@ -303,6 +309,7 @@ async fn transition(pe: &SharedPe, include_machine_results: bool, only: &Value) 
     // results are this engine's next input, not only part of the reply.
     let payload = json!({
         "vector": vector,
+        "cloneGenerations": super::clone_composition::generations(&clones),
         "matchAlgorithm": match_algorithm,
         "includeMachineResults": true,
         "includePerceptualSpace": true,
@@ -332,7 +339,8 @@ async fn transition(pe: &SharedPe, include_machine_results: bool, only: &Value) 
                 machine_routes::numbers(&step["perceptualSpace"]),
                 &step["machineResults"],
             );
-            state.adopt_space(&space);
+            state.adopt_space(&super::clone_composition::fold(space, &clones));
+            state.clone_previous = clones.clone();
         }
         state.advance();
         // A completed push is the PE's commit (#600).
