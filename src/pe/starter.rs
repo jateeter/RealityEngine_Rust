@@ -397,7 +397,7 @@ async fn run_step(step: Value) {
         let kline = json!({
             "id": id, "instance": instance,
             "focal": { "machine": machine, "machineId": machine_id(machine).await, "sequence": sequence },
-            "open": o["open"], "chain": o["chain"], "continues": o["continues"], "fedBy": o["fedBy"],
+            "open": o["open"], "continues": o["continues"],
         });
         let f = lifecycle(
             "/klines/frames",
