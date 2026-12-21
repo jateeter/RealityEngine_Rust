@@ -7924,3 +7924,22 @@ mod dont_care_tests {
         );
     }
 }
+
+/// Whether the output a final event presents is latched: the event's
+/// `latchedOutput`, else its CES's, else the machine's, else single-shot
+/// (SURFACE_SPEC "Latched and single-shot outputs", 1.6.3).
+pub(crate) fn output_latched(machine: &Machine, sequence_id: &str, event_id: &str) -> bool {
+    let raw = &machine.raw;
+    let sequence = raw
+        .get("sequences")
+        .and_then(Value::as_array)
+        .and_then(|s| s.iter().find(|s| s["id"].as_str() == Some(sequence_id)));
+    let event = sequence
+        .and_then(|s| s["events"].as_array())
+        .and_then(|e| e.iter().find(|e| e["id"].as_str() == Some(event_id)));
+    [event, sequence, Some(raw)]
+        .into_iter()
+        .flatten()
+        .find_map(|declared| declared.get("latchedOutput").and_then(Value::as_bool))
+        .unwrap_or(false)
+}

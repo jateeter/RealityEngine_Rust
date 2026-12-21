@@ -839,6 +839,17 @@ impl Engine {
                 .or_default()
                 .push((s("sequence"), s("event"), jm));
         }
+        // A restore clears the held output cells of the machines it restores,
+        // as it clears their active lists (SURFACE_SPEC 1.6.3).
+        let restored: BTreeSet<String> = self
+            .machines
+            .iter()
+            .filter(|(_, m)| scope.contains(&m.name))
+            .map(|(id, _)| id.clone())
+            .collect();
+        self.steps
+            .held
+            .retain(|(machine_id, _), _| !restored.contains(machine_id));
         for m in self.machines.values_mut() {
             if !scope.contains(&m.name) {
                 continue;

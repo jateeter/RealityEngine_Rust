@@ -163,6 +163,10 @@ pub(crate) struct StepState {
     /// Event-bus bits written so far: re-applied over every later input, so
     /// a caller's vector cannot clobber a milestone, until a reset.
     latched: BTreeSet<usize>,
+    /// Output cells each machine has presented since the last reset, by
+    /// (machine id, region offset) (SURFACE_SPEC "Latched and single-shot
+    /// outputs", 1.6.3): each cell's value and whether it is latched.
+    pub(crate) held: BTreeMap<(String, usize), HeldRegion>,
     /// Every step, pushed or simulated, newest first
     /// (`GET /api/perceptual-simulation/history`).
     pub(crate) history: VecDeque<Arc<Step>>,
@@ -190,6 +194,7 @@ impl Default for StepState {
             osre: VecDeque::new(),
             completed: tokio::sync::watch::channel(-1).0,
             latched: BTreeSet::new(),
+            held: BTreeMap::new(),
             history: VecDeque::new(),
             simulation: crate::simulation::Simulation::default(),
             controls: StepControls::default(),
@@ -223,6 +228,7 @@ impl StepState {
         self.last_arbitration.clear();
         self.retained.clear();
         self.latched.clear();
+        self.held.clear();
         self.failsafe.reset_active();
         self.completed.send_replace(-1);
     }
@@ -445,6 +451,20 @@ fn resolve_cell(
     contestants: &[Contribution],
     entry: Option<&ArbitrationEntry>,
 ) -> (f64, Option<ArbitrationRecord>) {
+    // -1, the don't-care a hold entry carries for an unlatched cell, abstains
+    // (SURFACE_SPEC 1.6.1, 1.6.3): the cell resolves over the rest, and is -1
+    // when every contribution abstains.
+    if contestants.iter().any(|c| c.value == -1.0) {
+        let present: Vec<Contribution> = contestants
+            .iter()
+            .filter(|c| c.value != -1.0)
+            .cloned()
+            .collect();
+        if present.is_empty() {
+            return (-1.0, None);
+        }
+        return resolve_cell(cell, instant, &present, entry);
+    }
     if contestants.len() == 1 {
         return (contestants[0].value, None);
     }
@@ -524,6 +544,48 @@ struct MergeOperation {
     /// Its `ragStatusCode`, which a SEVERITY cell resolves by.
     rag_status_code: String,
     deprecation: Option<Value>,
+    /// A hold entry (SURFACE_SPEC "Latched and single-shot outputs", 1.6.3):
+    /// never an assertion.
+    hold: bool,
+}
+
+/// What a region holds since its last presentation (SURFACE_SPEC 1.6.3).
+#[derive(Clone, Debug)]
+pub(crate) struct HeldRegion {
+    machine_name: String,
+    output_merge: String,
+    length: usize,
+    values: Vec<f64>,
+    latched: Vec<bool>,
+}
+
+/// Records which cells a latched final event wrote (SURFACE_SPEC 1.6.3): the
+/// firing event is the last of its provenance.
+fn note_latched(
+    writes: &mut BTreeMap<(String, usize), Vec<bool>>,
+    machine: &Machine,
+    key: (String, usize),
+    sequence_id: &str,
+    provenance: &Value,
+    values: &[f64],
+) {
+    let event_id = provenance
+        .as_array()
+        .and_then(|p| p.last())
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !crate::output_latched(machine, sequence_id, event_id) {
+        return;
+    }
+    let cells = writes.entry(key).or_default();
+    if cells.len() < values.len() {
+        cells.resize(values.len(), false);
+    }
+    for (i, value) in values.iter().enumerate() {
+        if *value != -1.0 {
+            cells[i] = true;
+        }
+    }
 }
 
 impl MergeOperation {
@@ -544,6 +606,9 @@ impl MergeOperation {
         }
         if let Some(deprecation) = &self.deprecation {
             out["deprecation"] = deprecation.clone();
+        }
+        if self.hold {
+            out["hold"] = json!(true);
         }
         out
     }
@@ -831,6 +896,77 @@ impl Engine {
     /// `POST /api/perceive` and a perceptual-simulation step share (C++
     /// `run_phases`). The step is recorded in the step history, newest first.
     /// `overriding` is a comparator applied above every element's own.
+    /// Records this step's presentations, appends the hold entries, and
+    /// answers the unlatched cells to commit -1 where no entry writes them
+    /// (SURFACE_SPEC "Latched and single-shot outputs", 1.6.3).
+    fn apply_output_latches(
+        &mut self,
+        merges: &mut Vec<MergeOperation>,
+        latched_writes: &BTreeMap<(String, usize), Vec<bool>>,
+    ) -> Vec<usize> {
+        let mut presented = BTreeSet::new();
+        for op in merges.iter() {
+            let key = (op.machine_id.clone(), op.offset);
+            let written = latched_writes.get(&key);
+            let latched = op
+                .values
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    *v != -1.0 && written.and_then(|w| w.get(i)).copied().unwrap_or(false)
+                })
+                .collect();
+            self.steps.held.insert(
+                key.clone(),
+                HeldRegion {
+                    machine_name: op.machine_name.clone(),
+                    output_merge: op.output_merge.clone(),
+                    length: op.length,
+                    values: op.values.clone(),
+                    latched,
+                },
+            );
+            presented.insert(key);
+        }
+        let machines = &self.machines;
+        self.steps
+            .held
+            .retain(|(machine_id, _), _| machines.contains_key(machine_id));
+        let mut dont_care = Vec::new();
+        for ((machine_id, offset), h) in self.steps.held.iter_mut() {
+            if presented.contains(&(machine_id.clone(), *offset)) {
+                continue;
+            }
+            let mut any_latched = false;
+            for (value, latched) in h.values.iter_mut().zip(&h.latched) {
+                if *latched {
+                    any_latched = true;
+                } else {
+                    *value = -1.0;
+                }
+            }
+            if any_latched {
+                merges.push(MergeOperation {
+                    offset: *offset,
+                    length: h.length,
+                    machine_id: machine_id.clone(),
+                    machine_name: h.machine_name.clone(),
+                    output_merge: h.output_merge.clone(),
+                    sequence_ids: Vec::new(),
+                    values: h.values.clone(),
+                    provenance: Vec::new(),
+                    governance: None,
+                    rag_status_code: String::new(),
+                    deprecation: None,
+                    hold: true,
+                });
+            } else {
+                dont_care.extend((0..h.values.len()).map(|i| offset + i));
+            }
+        }
+        dont_care
+    }
+
     pub(crate) fn run_phases(
         &mut self,
         step_number: u64,
@@ -850,6 +986,13 @@ impl Engine {
         };
         let subscriptions = self.subscriptions();
         // ISRE(n): what every machine below reads, captured before any does.
+        // A -1 the previous commit left is a don't-care output cell, never an
+        // input: the ISRE reads it as 0 (SURFACE_SPEC 1.6.2, 1.6.3).
+        for cell in self.steps.space.iter_mut() {
+            if *cell == -1.0 {
+                *cell = 0.0;
+            }
+        }
         let isre = TrajectoryEntry::sparse(step_number, &self.steps.space);
         boundary(0);
 
@@ -906,6 +1049,8 @@ impl Engine {
 
         let mut machine_results = serde_json::Map::new();
         let mut merges: Vec<MergeOperation> = Vec::new();
+        // Per (machine, region), the cells a latched final event wrote (1.6.3).
+        let mut latched_writes: BTreeMap<(String, usize), Vec<bool>> = BTreeMap::new();
         let mut active_regions: Vec<(usize, usize, String, &'static str)> = Vec::new();
         // (machine id, sorted sequence ids, provenance) for every machine that
         // completed a Reality Event, whether or not its fold presented a value.
@@ -955,6 +1100,16 @@ impl Engine {
                             provenance.push(p.to_owned());
                         }
                     }
+                    for o in &outs {
+                        note_latched(
+                            &mut latched_writes,
+                            machine,
+                            (id.clone(), out_offset),
+                            o["sequenceId"].as_str().unwrap_or_default(),
+                            &o["provenance"],
+                            &crate::machine_routes::numbers(&o["vector"]),
+                        );
+                    }
                     merges.push(MergeOperation {
                         offset: out_offset,
                         length: out_length,
@@ -967,6 +1122,7 @@ impl Engine {
                         governance: None,
                         rag_status_code: String::new(),
                         deprecation: None,
+                        hold: false,
                     });
                 }
             }
@@ -998,11 +1154,19 @@ impl Engine {
                 {
                     for output in result["assertedOutputs"].as_array().into_iter().flatten() {
                         sequence_ids.push(sequence_id.clone());
-                        let values = output["vector"]
+                        let values: Vec<f64> = output["vector"]
                             .as_array()
                             .map(|v| v.iter().filter_map(Value::as_f64).collect())
                             .unwrap_or_default();
                         let action = output["metadata"]["action"].as_str().map(str::to_owned);
+                        note_latched(
+                            &mut latched_writes,
+                            machine,
+                            (id.clone(), output_offset),
+                            sequence_id,
+                            &output["provenance"],
+                            &values,
+                        );
                         pending.push((sequence_id.clone(), values, action));
                         for vertex in output["provenance"].as_array().into_iter().flatten() {
                             if let Some(vertex) = vertex.as_str()
@@ -1128,9 +1292,11 @@ impl Engine {
                     governance: governance.map(|(_, _, decision)| decision),
                     rag_status_code,
                     deprecation,
+                    hold: false,
                 });
             }
         }
+        let dont_care = self.apply_output_latches(&mut merges, &latched_writes);
         merges.sort_by(|a, b| {
             a.machine_name
                 .cmp(&b.machine_name)
@@ -1185,6 +1351,14 @@ impl Engine {
             space[*cell] = value;
             if value != 0.0 {
                 osre_cells.push((*cell, value));
+            }
+        }
+        // An unlatched cell no entry wrote at this step holds the don't-care
+        // (SURFACE_SPEC "Latched and single-shot outputs", 1.6.3).
+        for cell in dont_care {
+            if fan_in.get(cell) == Some(&0) {
+                space[cell] = -1.0;
+                osre_cells.push((cell, -1.0));
             }
         }
         osre_cells.sort_by_key(|(cell, _)| *cell);
@@ -1273,8 +1447,10 @@ impl Engine {
         // for step n finds n's records already there.
         self.steps.retain_arbitration(step_number, at, &records);
         self.steps.last_arbitration = records;
+        // A hold entry asserts nothing (SURFACE_SPEC 1.6.3).
         let ops: Vec<crate::kline::Op> = merges
             .iter()
+            .filter(|m| !m.hold)
             .map(|m| crate::kline::Op {
                 machine: m.machine_name.clone(),
                 region: (m.offset as i64, m.length as i64),
@@ -1576,6 +1752,128 @@ pub(crate) async fn step_pair(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A one-event machine writing [1, 0] into cells 10..11 when cell 0 is 1,
+    /// with `latchedOutput` declared where given.
+    fn latch_machine(machine: Option<bool>, sequence: Option<bool>, event: Option<bool>) -> Value {
+        let mut def = json!({ "version": "1.0.0", "machine": {
+            "name": "L",
+            "perceptualMapping": { "input": { "offset": 0, "length": 1 }, "output": { "offset": 10, "length": 2 } },
+            "sequences": [{ "id": "s", "events": [{ "id": "e", "isInitial": true,
+                "elements": [{ "value": 1 }], "outputEvents": [{ "id": "o", "vector": [1, 0] }] }] }]
+        }});
+        if let Some(b) = machine {
+            def["machine"]["latchedOutput"] = json!(b);
+        }
+        if let Some(b) = sequence {
+            def["machine"]["sequences"][0]["latchedOutput"] = json!(b);
+        }
+        if let Some(b) = event {
+            def["machine"]["sequences"][0]["events"][0]["latchedOutput"] = json!(b);
+        }
+        def
+    }
+
+    /// Latched and single-shot outputs (SURFACE_SPEC 1.6.3,
+    /// RealityEngine_CI#1028 part 2), the cases of C++ verify_latched_outputs.
+    #[test]
+    fn latched_and_single_shot_outputs() {
+        let latched = |m, s, e| {
+            let mut engine = crate::Engine::new(16);
+            engine.load_machine(latch_machine(m, s, e)).unwrap();
+            let machine = engine.machines.values().next().unwrap();
+            crate::output_latched(machine, "s", "e")
+        };
+        assert!(!latched(None, None, None));
+        assert!(latched(Some(true), None, None));
+        assert!(!latched(Some(true), Some(false), None));
+        assert!(latched(Some(false), Some(false), Some(true)));
+        assert!(!latched(Some(true), None, Some(false)));
+
+        let run = |decl: Option<bool>| {
+            let mut engine = crate::Engine::new(16);
+            engine
+                .load_machine(latch_machine(decl, None, None))
+                .unwrap();
+            engine
+        };
+        let input = |v: f64| {
+            let mut x = vec![0.0; 16];
+            x[0] = v;
+            x
+        };
+        let holds = |s: &Step| {
+            s.merge_batch
+                .iter()
+                .filter(|op| op["hold"] == json!(true))
+                .count()
+        };
+
+        // Single-shot: presented, then -1 with no entry, kept by a matching final.
+        let mut engine = run(None);
+        let s = engine.perceive(&input(1.0), None).unwrap();
+        assert_eq!((s.perceptual_space[10], s.perceptual_space[11]), (1.0, 0.0));
+        let s = engine.perceive(&input(0.0), None).unwrap();
+        assert!(s.merge_batch.is_empty());
+        assert_eq!(
+            (s.perceptual_space[10], s.perceptual_space[11]),
+            (-1.0, -1.0)
+        );
+        assert_eq!(
+            engine.steps.osre.back().unwrap().non_zero,
+            vec![(10, -1.0), (11, -1.0)]
+        );
+        let s = engine.perceive(&input(0.0), None).unwrap();
+        assert_eq!(s.perceptual_space[10], -1.0, "stays -1");
+        assert!(
+            engine
+                .steps
+                .isre
+                .back()
+                .unwrap()
+                .non_zero
+                .iter()
+                .all(|(_, v)| *v != -1.0)
+        );
+        engine.perceive(&input(1.0), None).unwrap();
+        let s = engine.perceive(&input(1.0), None).unwrap();
+        assert_eq!(
+            s.perceptual_space[10], 1.0,
+            "a final matching the next step keeps the cell"
+        );
+
+        // Latched: a hold entry re-presents the held values until reset.
+        let mut engine = run(Some(true));
+        engine.perceive(&input(1.0), None).unwrap();
+        let s = engine.perceive(&input(0.0), None).unwrap();
+        assert_eq!((holds(&s), s.merge_batch.len()), (1, 1));
+        let h = &s.merge_batch[0];
+        assert_eq!(
+            (&h["sequenceIds"], &h["provenance"], &h["values"]),
+            (&json!([]), &json!([]), &json!([1.0, 0.0]))
+        );
+        assert_eq!((s.perceptual_space[10], s.perceptual_space[11]), (1.0, 0.0));
+        let s = engine.perceive(&input(0.0), None).unwrap();
+        assert_eq!((holds(&s), s.perceptual_space[10]), (1, 1.0));
+        engine.steps.reset();
+        let s = engine.perceive(&input(0.0), None).unwrap();
+        assert_eq!(
+            (holds(&s), s.perceptual_space[10]),
+            (0, 0.0),
+            "reset clears the held cells"
+        );
+
+        // The arbiter reads -1 as an abstention.
+        let min = entry("MIN", "");
+        assert_eq!(
+            resolve(&[contestant(-1.0, ""), contestant(0.4, "")], Some(&min)),
+            0.4
+        );
+        assert_eq!(
+            resolve(&[contestant(-1.0, ""), contestant(-1.0, "")], Some(&min)),
+            -1.0
+        );
+    }
 
     fn contestant(value: f64, rag: &str) -> Contribution {
         Contribution {
