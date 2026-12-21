@@ -1411,6 +1411,9 @@ impl Engine {
         }
         // An unlatched cell no entry wrote at this step holds the don't-care
         // (SURFACE_SPEC "Latched and single-shot outputs", 1.6.3).
+        // Once per cell: two machines presenting into one region both name it
+        // (RealityEngine_CI#1108).
+        let dont_care: BTreeSet<usize> = dont_care.into_iter().collect();
         for cell in dont_care {
             if fan_in.get(cell) == Some(&0) {
                 space[cell] = -1.0;

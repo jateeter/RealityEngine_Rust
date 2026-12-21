@@ -1355,7 +1355,11 @@ impl Tracker {
                     break;
                 }
                 let c = op.region.0 + i;
-                if *v == -1.0 || c < input.0 || c >= input.0 + input.1 || isre.get(&c) != Some(v) {
+                if *v == -1.0
+                    || c < input.0
+                    || c >= input.0 + input.1
+                    || isre.get(&c).copied().unwrap_or(0.0) != *v
+                {
                     continue;
                 }
                 let idx = (c - input.0) as usize;
