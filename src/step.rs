@@ -825,6 +825,62 @@ fn region(mapping: Option<&Value>) -> (usize, usize) {
 }
 
 impl Engine {
+    /// The held output cells, for a snapshot's `heldAfter` (RealityEngine_CI#1108).
+    pub(crate) fn held_snapshot(&self) -> Vec<crate::snapshot::Held> {
+        self.steps
+            .held
+            .iter()
+            .filter(|((id, _), _)| self.machines.contains_key(id))
+            .map(|((_, offset), h)| crate::snapshot::Held {
+                machine: h.machine_name.clone(),
+                offset: *offset,
+                length: h.length,
+                latched: h
+                    .values
+                    .iter()
+                    .zip(&h.latched)
+                    .enumerate()
+                    .filter(|(_, (_, l))| **l)
+                    .map(|(i, (v, _))| (offset + i, *v))
+                    .collect(),
+            })
+            .collect()
+    }
+
+    /// Installs `held` for the machines named in `names`.
+    pub(crate) fn restore_held(
+        &mut self,
+        names: &BTreeSet<String>,
+        held: &[crate::snapshot::Held],
+    ) {
+        for h in held {
+            if !names.contains(&h.machine) || h.length == 0 {
+                continue;
+            }
+            let Some((id, m)) = self.machines.iter().find(|(_, m)| m.name == h.machine) else {
+                continue;
+            };
+            let mut values = vec![-1.0; h.length];
+            let mut latched = vec![false; h.length];
+            for (c, v) in &h.latched {
+                if *c >= h.offset && *c < h.offset + h.length {
+                    values[c - h.offset] = *v;
+                    latched[c - h.offset] = true;
+                }
+            }
+            let region = HeldRegion {
+                machine_name: h.machine.clone(),
+                output_merge: m.output_merge.clone(),
+                length: h.length,
+                values,
+                latched,
+            };
+            self.steps.held.insert((id.clone(), h.offset), region);
+        }
+    }
+}
+
+impl Engine {
     /// The width of the perceptual space: the seed, grown to every machine's
     /// mapping, every subscribed event-bus bit, and what has been presented.
     pub(crate) fn space_width(&self) -> usize {
@@ -1355,6 +1411,9 @@ impl Engine {
         }
         // An unlatched cell no entry wrote at this step holds the don't-care
         // (SURFACE_SPEC "Latched and single-shot outputs", 1.6.3).
+        // Once per cell: two machines presenting into one region both name it
+        // (RealityEngine_CI#1108).
+        let dont_care: BTreeSet<usize> = dont_care.into_iter().collect();
         for cell in dont_care {
             if fan_in.get(cell) == Some(&0) {
                 space[cell] = -1.0;
@@ -1462,6 +1521,7 @@ impl Engine {
         // contributions and clock, whether or not K-line capture is on.
         let limit = self.steps.controls.history_limit;
         let instance = self.clock.instance().to_owned();
+        let held = self.held_snapshot();
         self.retention.on_step(
             step_number,
             &instance,
@@ -1471,6 +1531,7 @@ impl Engine {
             ops.clone(),
             &self.machines,
             limit,
+            held,
         );
         // K-lines closed at this step are stored before its completion is
         // published (RealityEngine_CI#603). Called whatever capture says:
@@ -1883,6 +1944,41 @@ mod tests {
             (holds(&s), s.perceptual_space[10]),
             (0, 0.0),
             "reset clears the held cells"
+        );
+
+        // A snapshot keeps the held cells and a restore re-instantiates them
+        // (`heldAfter`, RealityEngine_CI#1108).
+        let mut engine = run(Some(true));
+        engine.perceive(&input(1.0), None).unwrap();
+        let json = crate::snapshot::held_json(&engine.held_snapshot());
+        assert_eq!(
+            crate::kline::jcs(&json),
+            r#"[{"latched":[[10,1],[11,0]],"machine":"L","region":{"length":2,"offset":10}}]"#
+        );
+        engine.steps.reset();
+        let held = crate::snapshot::parse_held(&json);
+        engine.restore_held(&["other".to_owned()].into_iter().collect(), &held);
+        assert!(
+            engine.held_snapshot().is_empty(),
+            "out of scope: nothing installed"
+        );
+        engine.restore_held(&["L".to_owned()].into_iter().collect(), &held);
+        let s = engine.perceive(&input(0.0), None).unwrap();
+        assert_eq!(
+            (holds(&s), s.perceptual_space[10], s.perceptual_space[11]),
+            (1, 1.0, 0.0)
+        );
+        let mut engine = run(None);
+        engine.perceive(&input(1.0), None).unwrap();
+        let held =
+            crate::snapshot::parse_held(&crate::snapshot::held_json(&engine.held_snapshot()));
+        engine.steps.reset();
+        engine.restore_held(&["L".to_owned()].into_iter().collect(), &held);
+        let s = engine.perceive(&input(0.0), None).unwrap();
+        assert!(s.merge_batch.is_empty());
+        assert_eq!(
+            (s.perceptual_space[10], s.perceptual_space[11]),
+            (-1.0, -1.0)
         );
 
         // The arbiter reads -1 as an abstention.

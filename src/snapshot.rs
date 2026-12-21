@@ -40,6 +40,64 @@ pub(crate) struct Retained {
     osre: TrajectoryEntry,
     ops: Vec<Op>,
     after: Vec<ActiveEntry>,
+    /// The held output cells after the step (`heldAfter`, RealityEngine_CI#1108).
+    held: Vec<Held>,
+}
+
+/// A held output region (`heldAfter`, RealityEngine_CI#1108): a region the
+/// machine has presented into since the last reset, with its latched cells as
+/// absolute `(cell, value)` pairs; every other cell of the region holds -1.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Held {
+    pub(crate) machine: String,
+    pub(crate) offset: usize,
+    pub(crate) length: usize,
+    pub(crate) latched: Vec<(usize, f64)>,
+}
+
+/// The canonical `heldAfter`: ordered by (machine bytes, region offset).
+pub(crate) fn held_json(held: &[Held]) -> Value {
+    let mut list = held.to_vec();
+    list.sort_by(|a, b| {
+        a.machine
+            .as_bytes()
+            .cmp(b.machine.as_bytes())
+            .then(a.offset.cmp(&b.offset))
+    });
+    Value::Array(
+        list.into_iter()
+            .map(|h| {
+                let mut cells = h.latched.clone();
+                cells.sort_by_key(|c| c.0);
+                json!({
+                    "machine": h.machine,
+                    "region": { "offset": h.offset, "length": h.length },
+                    "latched": cells.into_iter().map(|(c, v)| json!([c, v])).collect::<Vec<_>>(),
+                })
+            })
+            .collect(),
+    )
+}
+
+/// A snapshot's `heldAfter`, parsed; absent or malformed entries are skipped.
+pub(crate) fn parse_held(v: &Value) -> Vec<Held> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| {
+            Some(Held {
+                machine: e["machine"].as_str()?.to_owned(),
+                offset: e["region"]["offset"].as_u64()? as usize,
+                length: e["region"]["length"].as_u64()? as usize,
+                latched: e["latched"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|p| Some((p.get(0)?.as_u64()? as usize, p.get(1)?.as_f64()?)))
+                    .collect(),
+            })
+        })
+        .collect()
 }
 
 /// Every retained step's active list, contributions and clock.
@@ -81,6 +139,7 @@ impl Retention {
         ops: Vec<Op>,
         machines: &BTreeMap<String, Machine>,
         limit: usize,
+        held: Vec<Held>,
     ) {
         self.restored = None;
         if self.steps.is_empty() && !self.base_set {
@@ -95,6 +154,7 @@ impl Retention {
             osre,
             ops,
             after: all_actives(machines),
+            held,
         });
         // Keep historyLimit steps; the newest one leaving becomes the base for the next.
         while self.steps.len() > limit.max(1) {
@@ -768,6 +828,8 @@ impl Engine {
                 "activeBefore": kline::actives_json(only(&before, scope.as_ref())),
                 "pairs": pairs,
                 "activeAfter": kline::actives_json(only(&r.at(to).expect("checked").after, scope.as_ref())),
+                "heldAfter": held_json(&r.at(to).expect("checked").held.iter()
+                    .filter(|h| scope.as_ref().is_none_or(|s| s.contains(&h.machine))).cloned().collect::<Vec<_>>()),
                 "sharedCells": shared.into_iter().collect::<Vec<_>>(),
             },
             "arbitration": arbitration,
@@ -839,8 +901,9 @@ impl Engine {
                 .or_default()
                 .push((s("sequence"), s("event"), jm));
         }
-        // A restore clears the held output cells of the machines it restores,
-        // as it clears their active lists (SURFACE_SPEC 1.6.3).
+        // A restore replaces the held output cells of the machines it restores,
+        // as it replaces their active lists: cleared here, re-instantiated from
+        // the snapshot's `heldAfter` below (SURFACE_SPEC 1.6.3; #1108).
         let restored: BTreeSet<String> = self
             .machines
             .iter()
@@ -872,6 +935,8 @@ impl Engine {
                 }
             }
         }
+        // The held output cells come back with the active lists (#1108).
+        self.restore_held(&scope, &parse_held(&kl["heldAfter"]));
         // Any restore is a retention boundary (#904): the next step starts from
         // the live list, and until it the restored snapshot is what a capture
         // returns.
