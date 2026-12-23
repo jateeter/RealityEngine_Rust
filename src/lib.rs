@@ -7812,6 +7812,99 @@ mod tests {
         let (_, deleted) = send(&app, "DELETE", "/api/vectors/w", None).await;
         assert_eq!(deleted, json!({ "success": true, "id": "w" }));
     }
+
+    /// RealityEngine_Rust#14: starting from default VECTOR_DIMENSION (7680),
+    /// loading a machine mapped above 16,944 grows the engine dimension so the
+    /// full corpus fits without an explicit startup dimension override.
+    #[test]
+    fn dimension_grows_on_high_offset_machine() {
+        let mut engine = Engine::new(7680);
+        assert_eq!(engine.dimension, 7680);
+        let definition = json!({
+            "version": "1.0.0",
+            "machine": {
+                "id": "high-offset-machine",
+                "name": "High Offset Machine",
+                "perceptualMapping": {
+                    "input": { "offset": 16940, "length": 4 },
+                    "output": { "offset": 16944, "length": 4 }
+                },
+                "sequences": [{
+                    "id": "seq-high",
+                    "events": [{
+                        "id": "e0",
+                        "isInitial": true,
+                        "elements": [
+                            { "value": 1, "comparatorType": "equals" },
+                            { "value": 0, "comparatorType": "equals" },
+                            { "value": 0, "comparatorType": "equals" },
+                            { "value": 0, "comparatorType": "equals" }
+                        ],
+                        "nextEventIds": [],
+                        "outputEvents": [{ "id": "out0", "vector": [1, 0, 0, 0] }]
+                    }]
+                }]
+            }
+        });
+        engine.load_machine(definition).unwrap();
+        assert_eq!(engine.dimension, 16948);
+    }
+
+    /// RealityEngine_Rust#14: concurrent POST /api/engine/process calls
+    /// interleaved with machine registration and engine reset observe atomic
+    /// engine steps (never a torn output set or error).
+    #[tokio::test]
+    async fn concurrent_process_register_and_reset_stay_atomic() {
+        let (app, _) = loaded_app();
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let app_clone = app.clone();
+            handles.push(tokio::spawn(async move {
+                let (status, body) = send(
+                    &app_clone,
+                    "POST",
+                    "/api/engine/process",
+                    Some(json!({ "vector": [1, 0, 0, 0, 0, 0, 0, 0] })),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "call {i}: {body}");
+                let outputs = body["result"]["outputs"].as_array().expect("outputs array");
+                let ids: std::collections::HashSet<&str> = outputs
+                    .iter()
+                    .filter_map(|o| o["machineId"].as_str())
+                    .collect();
+                assert_eq!(
+                    ids.len(),
+                    outputs.len(),
+                    "duplicate or torn machine outputs in call {i}"
+                );
+            }));
+        }
+        let app_reg = app.clone();
+        handles.push(tokio::spawn(async move {
+            let mut extra = machine_definition();
+            extra["machine"]["id"] = json!("concurrent-extra");
+            extra["machine"]["name"] = json!("Concurrent Extra");
+            extra["machine"]["perceptualMapping"] = json!({
+                "input": { "offset": 4, "length": 1 },
+                "output": { "offset": 5, "length": 1 }
+            });
+            let (status, body) = send(&app_reg, "POST", "/api/machines", Some(extra)).await;
+            assert!(
+                status == StatusCode::OK || status == StatusCode::CREATED,
+                "register status {status}: {body}"
+            );
+        }));
+        let app_reset = app.clone();
+        handles.push(tokio::spawn(async move {
+            let (status, body) =
+                send(&app_reset, "POST", "/api/engine/reset", Some(json!({}))).await;
+            assert_eq!(status, StatusCode::OK, "reset: {body}");
+        }));
+        for handle in handles {
+            handle.await.unwrap();
+        }
+    }
 }
 
 #[cfg(test)]
