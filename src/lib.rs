@@ -2845,12 +2845,33 @@ fn kline_tracker(clock: &Arc<InstanceClock>) -> Result<kline::Tracker, EngineErr
         );
         tracker.start_capture().map_err(EngineError::internal)?;
     }
-    // A population over budget from an earlier run warns from boot.
-    tracker.refresh_budget();
+    // Boot reads no segment (SURFACE_SPEC "The K-line store", RealityEngine_CI#1160):
+    // the store is read on its first use, as on C++, so the budget is not
+    // refreshed here.
     Ok(tracker)
 }
 
 /// `GET /api/klines?outcome=&machine=&sequence=&since=&limit=`.
+/// Reads the K-line store before a K-line route reads it (RealityEngine_CI#1160).
+/// The first route to arrive takes the write lock to load; every later one
+/// sees it loaded under the read lock and goes straight on.
+fn load_klines(engine: &SharedEngine) -> Result<(), (StatusCode, Json<Value>)> {
+    if engine
+        .read()
+        .map_err(|_| error_response(lock_error()))?
+        .klines
+        .store_loaded()
+    {
+        return Ok(());
+    }
+    engine
+        .write()
+        .map_err(|_| error_response(lock_error()))?
+        .klines
+        .ensure_loaded()
+        .map_err(|e| error_response(EngineError::internal(e)))
+}
+
 async fn klines_list(
     State(engine): State<SharedEngine>,
     Query(query): Query<HashMap<String, String>>,
@@ -2865,6 +2886,7 @@ async fn klines_list(
             "since and limit are non-negative integers",
         )));
     };
+    load_klines(&engine)?;
     let state = engine.read().map_err(|_| error_response(lock_error()))?;
     let filter = kline::ListFilter {
         outcome: get("outcome"),
@@ -2883,6 +2905,7 @@ async fn klines_list(
 async fn klines_open(
     State(engine): State<SharedEngine>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    load_klines(&engine)?;
     let state = engine.read().map_err(|_| error_response(lock_error()))?;
     Ok(Json(state.klines.open_json()))
 }
@@ -2890,6 +2913,7 @@ async fn klines_open(
 async fn klines_stats(
     State(engine): State<SharedEngine>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    load_klines(&engine)?;
     let state = engine.read().map_err(|_| error_response(lock_error()))?;
     Ok(Json(state.klines.stats()))
 }
@@ -2898,6 +2922,7 @@ async fn kline_get(
     State(engine): State<SharedEngine>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    load_klines(&engine)?;
     let state = engine.read().map_err(|_| error_response(lock_error()))?;
     state
         .klines
