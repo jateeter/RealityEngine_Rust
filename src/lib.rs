@@ -18,6 +18,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+mod acs_vote;
 mod arbitration;
 mod auxiliary;
 mod clones;
@@ -3144,11 +3145,42 @@ async fn process_machine(
         .map_err(error_response)
 }
 
+/// The instance's ACS voter, or why it cannot vote.
+type AcsVoter = Arc<Result<acs_vote::Voter, String>>;
+
 async fn process_all(
     State(engine): State<SharedEngine>,
+    axum::Extension(voter): axum::Extension<AcsVoter>,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let Json(body) = body.map_err(json_rejection)?;
+    // A vote (SURFACE_SPEC 1.7.0, RealityEngine_CI#1175) commits nothing: it
+    // never takes the engine lock.
+    if let Some(vote) = body.get("acsVote") {
+        let refuse =
+            |status: StatusCode, message: String| (status, Json(json!({ "error": message })));
+        for key in ["vector", "sparseVector", "domainVectors"] {
+            if body.get(key).is_some() {
+                return Err(refuse(
+                    StatusCode::BAD_REQUEST,
+                    format!("a vote (acsVote) carries no {key}"),
+                ));
+            }
+        }
+        let voter = voter.as_ref().as_ref().map_err(|why| {
+            refuse(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("this instance cannot vote: {why}"),
+            )
+        })?;
+        let verdict = voter.vote(vote).map_err(|e| {
+            refuse(
+                StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_REQUEST),
+                e.message,
+            )
+        })?;
+        return Ok(Json(json!({ "result": { "acsVerdict": verdict } })));
+    }
     let input = input_from_body(&body, "vector").map_err(error_response)?;
     let mut state = engine.write().map_err(|_| error_response(lock_error()))?;
     Ok(Json(json!({ "result": state.process_all(&input) })))
@@ -3185,6 +3217,14 @@ async fn reset(
 }
 
 pub fn app(engine: Engine) -> Router {
+    // The ACS vote's policy and key, read once at boot (SURFACE_SPEC 1.7.0,
+    // RealityEngine_CI#1175); an instance without them answers a vote 503.
+    let voter = acs_vote::voter_from_env(engine.clock.instance());
+    app_with_voter(engine, voter)
+}
+
+fn app_with_voter(engine: Engine, voter: Result<acs_vote::Voter, String>) -> Router {
+    let voter: AcsVoter = Arc::new(voter);
     let clock = Arc::clone(&engine.clock);
     let state = Arc::new(RwLock::new(engine));
     Router::new()
@@ -3359,6 +3399,7 @@ pub fn app(engine: Engine) -> Router {
             clock,
             participant_clock::server,
         ))
+        .layer(axum::Extension(voter))
         .with_state(state)
 }
 
@@ -4059,6 +4100,54 @@ mod tests {
             status,
             serde_json::from_slice(&bytes).unwrap_or(Value::Null),
         )
+    }
+
+    /// SURFACE_SPEC 1.7.0 (RealityEngine_CI#1175): a vote is answered with a
+    /// signed verdict and commits nothing: no history, no clock tick, no step.
+    #[tokio::test]
+    async fn engine_process_acs_vote_commits_nothing() {
+        let mut engine = Engine::new(8);
+        engine.load_machine(machine_definition()).unwrap();
+        let uuid = engine.clock.instance().to_string();
+        let policy = json!({"policyVersion": "re-a2a-policy-v0.1", "default": {"disposition": "deny"},
+            "rules": [{"id": "r", "hook": "protocols/MCP/tools/call",
+                "when": {"field": "request.name", "op": "eq", "value": "re.read_state"},
+                "then": {"disposition": "allow", "reason": "read"}}]});
+        let key = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+        let app = app_with_voter(engine, acs_vote::Voter::new(policy, key, &uuid));
+        let (_, active0) = send(&app, "GET", "/api/engine/active", None).await;
+        let (_, clock0) = send(&app, "GET", "/api/engine/clock", None).await;
+        let vote = json!({"acsVote": {"voteId": "vote-1", "hook": "protocols/MCP/tools/call",
+            "request": {"name": "re.read_state"}}});
+        let (status, body) = send(&app, "POST", "/api/engine/process", Some(vote)).await;
+        let verdict = &body["result"]["acsVerdict"];
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(verdict["verdict"], "allow");
+        assert_eq!(verdict["ruleId"], "r");
+        assert_eq!(verdict["instanceUuid"], json!(uuid));
+        assert_eq!(verdict["signature"].as_str().map(str::len), Some(64));
+        let (_, history) = send(&app, "GET", "/api/engine/history", None).await;
+        assert_eq!(history["history"], json!([]), "a vote recorded history");
+        let (_, active1) = send(&app, "GET", "/api/engine/active", None).await;
+        assert_eq!(active1, active0, "a vote moved active events");
+        let (_, clock1) = send(&app, "GET", "/api/engine/clock", None).await;
+        for k in ["instance", "lamport", "commit", "step"] {
+            assert_eq!(clock1[k], clock0[k], "a vote ticked the clock ({k})");
+        }
+        let with_vector = json!({"acsVote": {"voteId": "v", "hook": "h"}, "vector": [1]});
+        let (status, _) = send(&app, "POST", "/api/engine/process", Some(with_vector)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let no_id = json!({"acsVote": {"hook": "h"}});
+        let (status, _) = send(&app, "POST", "/api/engine/process", Some(no_id)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let unkeyed = app_with_voter(
+            Engine::new(8),
+            Err("INSTANCE_ACS_KEY_FILE is not set".into()),
+        );
+        let vote = json!({"acsVote": {"voteId": "v", "hook": "h"}});
+        let (status, _) = send(&unkeyed, "POST", "/api/engine/process", Some(vote)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     }
 
     fn loaded_app() -> (Router, String) {
