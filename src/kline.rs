@@ -425,20 +425,42 @@ pub(crate) struct Store {
     /// The control that bounds this store, named in its budget warning: the
     /// PE's ISRE composition store shares the format (`isreStoreMaxBytes`).
     budget_name: Option<&'static str>,
+    /// Whether the directory has been read. Opening creates the directory and
+    /// reads nothing (SURFACE_SPEC "The K-line store": boot reads no segment,
+    /// RealityEngine_CI#1160); the first use reads it, as C++
+    /// `Store::ensure_loaded` does.
+    loaded: bool,
 }
 
 impl Store {
     pub(crate) fn open(dir: Option<PathBuf>) -> Result<Self, String> {
-        let mut store = Self {
+        let store = Self {
+            loaded: dir.is_none(),
             dir,
             ..Self::default()
         };
-        if let Some(dir) = store.dir.clone() {
-            fs::create_dir_all(&dir)
-                .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-            store.load(&dir)?;
+        if let Some(dir) = &store.dir {
+            fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         }
         Ok(store)
+    }
+
+    /// Whether the directory has been read (an in-memory store always has).
+    pub(crate) fn is_loaded(&self) -> bool {
+        self.loaded || self.dir.is_none()
+    }
+
+    /// Reads the directory on first use: a K-line route, the first captured
+    /// step, a budget or control change. Every later call is a no-op.
+    pub(crate) fn ensure_loaded(&mut self) -> Result<(), String> {
+        if self.is_loaded() {
+            return Ok(());
+        }
+        self.loaded = true;
+        match self.dir.clone() {
+            Some(dir) => self.load(&dir),
+            None => Ok(()),
+        }
     }
 
     fn load(&mut self, dir: &Path) -> Result<(), String> {
@@ -627,6 +649,7 @@ impl Store {
         if lines.is_empty() {
             return Ok(());
         }
+        self.ensure_loaded()?;
         let format = lines
             .iter()
             .filter_map(|l| l["format"].as_str())
@@ -806,6 +829,7 @@ impl Store {
     }
 
     pub(crate) fn mark_exported(&mut self, names: &BTreeSet<String>) -> Result<(), String> {
+        self.ensure_loaded()?;
         for s in &mut self.segments {
             if names.contains(&s.name) {
                 s.exported = true;
@@ -819,7 +843,11 @@ impl Store {
 
     pub(crate) fn refresh_warnings(&mut self, controls: &Controls) {
         self.last_controls = controls.clone();
-        let w = self.compute_warnings(controls);
+        // A budget change is a trigger: the warnings measure what is stored.
+        let w = match self.ensure_loaded() {
+            Ok(()) => self.compute_warnings(controls),
+            Err(error) => vec![format!("K-line store unreadable: {error}")],
+        };
         if let Ok(mut cache) = self.warnings.lock() {
             *cache = w;
         }
@@ -830,6 +858,7 @@ impl Store {
     }
 
     pub(crate) fn enforce_budget(&mut self, controls: &Controls) -> Result<(), String> {
+        self.ensure_loaded()?;
         let sealed_bytes = |segs: &[Segment]| -> u64 {
             segs.iter()
                 .filter(|s| s.sealed && !s.archived)
@@ -1295,6 +1324,16 @@ impl Tracker {
 
     pub(crate) fn health_warnings(&self) -> Vec<String> {
         self.store.cached_warnings()
+    }
+
+    /// Whether the store has been read; the K-line read routes load it first
+    /// (`ensure_loaded`) under the write lock, then read under the read lock.
+    pub(crate) fn store_loaded(&self) -> bool {
+        self.store.is_loaded()
+    }
+
+    pub(crate) fn ensure_loaded(&mut self) -> Result<(), String> {
+        self.store.ensure_loaded()
     }
 
     pub(crate) fn refresh_budget(&mut self) {
@@ -3001,6 +3040,7 @@ impl Tracker {
         since: u64,
         machines: &BTreeSet<String>,
     ) -> Result<String, String> {
+        self.store.ensure_loaded()?;
         let mut body = String::new();
         let mut count = 0usize;
         let mut segments = BTreeSet::new();
@@ -3094,5 +3134,50 @@ mod tests {
         let page = tracker.list(None, None, None, 0, 1);
         assert_eq!(page["klines"].as_array().unwrap().len(), 2);
         assert_eq!(page["next"], json!(2));
+    }
+
+    /// RealityEngine_CI#1160: opening reads nothing; the first use reads the
+    /// directory, and an append into an unread store keeps what was there.
+    #[test]
+    fn the_store_is_read_on_first_use_not_at_open() {
+        let dir = std::env::temp_dir().join(format!(
+            "re-kline-1160-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let rec = |id: &str, commit: u64| {
+            json!({ "format": "re-kline/1", "id": id, "focal": { "machine": "m", "sequence": "s" },
+                    "outcome": "completed", "open": { "step": 0 }, "close": { "commit": commit, "step": 0 } })
+        };
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("segment-1.jsonl"),
+            format!("{}\n", jcs(&rec("a", 1))),
+        )
+        .unwrap();
+
+        let store = Store::open(Some(dir.clone())).unwrap();
+        assert!(!store.is_loaded());
+        assert!(!dir.join("index.json").exists(), "open wrote index.json");
+
+        let mut store = store;
+        store.ensure_loaded().unwrap();
+        assert!(dir.join("index.json").exists());
+        assert_eq!(store.len(), 1);
+
+        // An unread store that captures first still holds the earlier record.
+        let mut fresh = Store::open(Some(dir.clone())).unwrap();
+        fresh.append(&[rec("b", 2)], "f", 2).unwrap();
+        assert_eq!(fresh.len(), 2);
+
+        // A budget change is a trigger.
+        let mut budget = Store::open(Some(dir.clone())).unwrap();
+        budget.refresh_warnings(&Controls::default());
+        assert!(budget.is_loaded());
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
