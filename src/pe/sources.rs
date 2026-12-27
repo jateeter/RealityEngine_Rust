@@ -537,6 +537,9 @@ impl PerceptionEngine {
             if other_id == id {
                 continue;
             }
+            if other.region.offset < 0 || other.region.length < 0 {
+                return false;
+            }
             if matches!(&other.detail, Detail::Sensor { sensor_id: sid, .. } if sid == sensor_id)
                 || (other.region.offset < s.region.offset + s.region.length
                     && (other.region.offset > s.region.offset
