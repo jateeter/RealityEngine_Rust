@@ -23,7 +23,12 @@ fn connector() -> HttpsConnector<HttpConnector> {
     CONNECTOR
         .get_or_init(|| {
             let builder = hyper_rustls::HttpsConnectorBuilder::new();
-            let builder = match builder.with_native_roots() {
+            // The provider is named, not implied: hyper-rustls 0.27.11
+            // deprecates implicit CryptoProvider selection. aws-lc-rs is the
+            // only provider this crate enables, so the choice is unchanged.
+            let builder = match builder
+                .with_provider_and_native_roots(rustls::crypto::aws_lc_rs::default_provider())
+            {
                 Ok(builder) => builder,
                 Err(_) => hyper_rustls::HttpsConnectorBuilder::new().with_tls_config(
                     rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
