@@ -509,7 +509,8 @@ impl PerceptionEngine {
             || *ttl_ms <= 0
             || s.region.offset < 0
             || s.region.length <= 0
-            || (s.region.offset + s.region.length) as usize > self.persistent_vector.len()
+            || s.region.length as usize > self.persistent_vector.len()
+            || s.region.offset as usize > self.persistent_vector.len() - s.region.length as usize
         {
             return false;
         }
@@ -538,7 +539,9 @@ impl PerceptionEngine {
             }
             if matches!(&other.detail, Detail::Sensor { sensor_id: sid, .. } if sid == sensor_id)
                 || (other.region.offset < s.region.offset + s.region.length
-                    && s.region.offset < other.region.offset + other.region.length)
+                    && (other.region.offset > s.region.offset
+                        || other.region.length
+                            > s.region.offset.saturating_sub(other.region.offset)))
             {
                 return false;
             }
