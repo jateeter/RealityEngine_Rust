@@ -488,6 +488,73 @@ impl PerceptionEngine {
         source
     }
 
+    fn reconcile_expired_source(&mut self, id: &str, expected: &Value) -> bool {
+        let Some(s) = self.sources.get(id) else {
+            return false;
+        };
+        let Some(want) = expected.as_object() else {
+            return false;
+        };
+        let Detail::Sensor {
+            sensor_id,
+            last_updated,
+            last_value,
+            ttl_ms,
+            ..
+        } = &s.detail
+        else {
+            return false;
+        };
+        if want.len() != 9
+            || *ttl_ms <= 0
+            || s.region.offset < 0
+            || s.region.length <= 0
+            || (s.region.offset + s.region.length) as usize > self.persistent_vector.len()
+        {
+            return false;
+        }
+        let actual = s.to_json(now());
+        for key in [
+            "id",
+            "sensorId",
+            "name",
+            "type",
+            "origin",
+            "ttlMs",
+            "region",
+            "lastUpdated",
+            "lastValue",
+        ] {
+            if want.get(key).is_none() || want.get(key) != actual.get(key) {
+                return false;
+            }
+        }
+        if last_updated.map_or(!last_value.is_empty(), |at| at < 0 || now() - at <= *ttl_ms) {
+            return false;
+        }
+        for (other_id, other) in &self.sources {
+            if other_id == id {
+                continue;
+            }
+            if matches!(&other.detail, Detail::Sensor { sensor_id: sid, .. } if sid == sensor_id)
+                || (other.region.offset < s.region.offset + s.region.length
+                    && s.region.offset < other.region.offset + other.region.length)
+            {
+                return false;
+            }
+        }
+        let cells = s.region.offset..s.region.offset + s.region.length;
+        if cells.clone().any(|cell| self.osre_fold.contains_key(&cell)) {
+            return false;
+        }
+        for cell in cells {
+            self.persistent_vector[cell as usize] = 0.0;
+            self.retired_source_cells.insert(cell as usize);
+        }
+        self.sources.get_mut(id).unwrap().active = false;
+        true
+    }
+
     fn deactivate(&mut self, id: &str) -> Option<Source> {
         let source = self.sources.get_mut(id)?;
         source.active = false;
@@ -696,6 +763,11 @@ impl PerceptionEngine {
     fn assemble_recording(&self, mut folds: Option<&mut Vec<Value>>) -> Vec<f64> {
         let now = now();
         let mut out = self.persistent_vector.clone();
+        for &cell in &self.retired_source_cells {
+            if cell < out.len() && !self.osre_fold.contains_key(&(cell as i64)) {
+                out[cell] = 0.0;
+            }
+        }
         // The source whose value landed in each cell: the last writer.
         let mut writer: Vec<Option<&Source>> = vec![None; out.len()];
         for source in self.composition_order() {
@@ -1107,6 +1179,20 @@ pub(crate) async fn update(
     let body = body_of(&body)?;
     let mut state = write(&pe)?;
     let existing = state.sources.get(&id).cloned().ok_or_else(not_found)?;
+    if let Some(expected) = body.get("reconcileExpired") {
+        if body.as_object().map_or(0, |m| m.len()) != 1
+            || !state.reconcile_expired_source(&id, expected)
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(json!({"error": "Source reconciliation precondition failed"})),
+            ));
+        }
+        let source = state.sources[&id].to_json(now());
+        state.broadcast_state();
+        return Ok(Json(json!({"source": source, "reconciliation": {
+            "version": 1, "scope": "SOURCE_REGION", "cacheFence": true, "sensorWritesReplayed": 0}})));
+    }
     let mut updated = existing.patched(&body).map_err(error_response)?;
     updated.id = id;
     let mut added = state.add_source(updated);
@@ -1308,4 +1394,48 @@ pub(crate) async fn machines(
         bytes,
     )
         .into_response())
+}
+
+#[cfg(test)]
+mod scoped_retirement_tests {
+    use super::*;
+    #[test]
+    fn scoped_retirement_fences_late_reply_and_keeps_foreign_cache() {
+        let mut pe = PerceptionEngine::new(8);
+        let source = Source::from_json(
+            &json!({"id":"owned","sensorId":"owned", "name":"original-enrollment",
+            "type":"sensor","origin":"mqtt","region":{"offset":0,"length":1},
+            "ttlMs":10,"lastUpdated":now()-1000,"lastValue":[0.5]}),
+        )
+        .unwrap();
+        pe.add_source(source);
+        pe.adopt_space(&[0.5, 0.0, 0.75, 0.375, 0.0, 0.0, 0.0, 0.0]);
+        pe.global_step = 37;
+        let actual = pe.sources["owned"].to_json(now());
+        let mut expected = json!({});
+        for key in [
+            "id",
+            "sensorId",
+            "name",
+            "type",
+            "origin",
+            "ttlMs",
+            "region",
+            "lastUpdated",
+            "lastValue",
+        ] {
+            expected[key] = actual[key].clone();
+        }
+        let mut wrong = expected.clone();
+        wrong["name"] = json!("replacement");
+        assert!(!pe.reconcile_expired_source("owned", &wrong));
+        assert!(pe.reconcile_expired_source("owned", &expected));
+        pe.adopt_space(&[0.5, 0.0, 0.75, 0.375, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(pe.global_step, 37);
+        let vector = pe.assemble();
+        assert_eq!((vector[0], vector[2], vector[3]), (0.0, 0.75, 0.375));
+        assert!(pe.update_sensor("owned", vec![0.625]));
+        assert_eq!(pe.assemble()[0], 0.625);
+        assert!(!pe.reconcile_expired_source("owned", &expected));
+    }
 }

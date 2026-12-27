@@ -61,6 +61,7 @@ pub struct PerceptionEngine {
     dimension: usize,
     global_step: u64,
     persistent_vector: Vec<f64>,
+    retired_source_cells: std::collections::BTreeSet<usize>,
     /// `gte` or `equals` (C++ `MatchAlgorithm`).
     match_algorithm: &'static str,
     /// `null` before any push, then the step the last push produced.
@@ -115,6 +116,7 @@ impl PerceptionEngine {
             dimension,
             global_step: 0,
             persistent_vector: vec![0.0; dimension],
+            retired_source_cells: std::collections::BTreeSet::new(),
             match_algorithm: "gte",
             last_push: Value::Null,
             re_url: "http://localhost:5801".to_owned(),
