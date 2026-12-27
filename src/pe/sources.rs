@@ -526,7 +526,23 @@ impl PerceptionEngine {
             "lastUpdated",
             "lastValue",
         ] {
-            if want.get(key).is_none() || want.get(key) != actual.get(key) {
+            let equal = if key == "lastValue" {
+                match (
+                    want.get(key).and_then(Value::as_array),
+                    actual.get(key).and_then(Value::as_array),
+                ) {
+                    (Some(a), Some(b)) => {
+                        a.len() == b.len()
+                            && a.iter().zip(b).all(|(x, y)| {
+                                x.is_number() && y.is_number() && x.as_f64() == y.as_f64()
+                            })
+                    }
+                    _ => want.get(key).is_some() && want.get(key) == actual.get(key),
+                }
+            } else {
+                want.get(key).is_some() && want.get(key) == actual.get(key)
+            };
+            if !equal {
                 return false;
             }
         }
@@ -541,7 +557,8 @@ impl PerceptionEngine {
                 return false;
             }
             if matches!(&other.detail, Detail::Sensor { sensor_id: sid, .. } if sid == sensor_id)
-                || (other.region.offset < s.region.offset + s.region.length
+                || (other.region.length > 0
+                    && other.region.offset < s.region.offset + s.region.length
                     && (other.region.offset > s.region.offset
                         || other.region.length
                             > s.region.offset.saturating_sub(other.region.offset)))
@@ -1443,5 +1460,48 @@ mod scoped_retirement_tests {
         assert!(pe.update_sensor("owned", vec![0.625]));
         assert_eq!(pe.assemble()[0], 0.625);
         assert!(!pe.reconcile_expired_source("owned", &expected));
+    }
+    #[test]
+    fn whole_valued_wire_samples_compare_numerically_with_strict_shape() {
+        let mut pe = PerceptionEngine::new(8);
+        pe.add_source(
+            Source::from_json(&json!({"id":"owned","sensorId":"owned","name":"original",
+            "type":"sensor","origin":"mqtt","region":{"offset":0,"length":1},
+            "ttlMs":10,"lastUpdated":now()-1000,"lastValue":[1.0]}))
+            .unwrap(),
+        );
+        let actual = pe.sources["owned"].to_json(now());
+        let mut expected = json!({});
+        for key in [
+            "id",
+            "sensorId",
+            "name",
+            "type",
+            "origin",
+            "ttlMs",
+            "region",
+            "lastUpdated",
+            "lastValue",
+        ] {
+            expected[key] = actual[key].clone();
+        }
+        for sample in [
+            json!(["1"]),
+            json!([true]),
+            json!([]),
+            json!([1, 1]),
+            json!([0.5]),
+            json!(null),
+        ] {
+            let mut bad = expected.clone();
+            bad["lastValue"] = sample;
+            assert!(!pe.reconcile_expired_source("owned", &bad));
+            assert_eq!(
+                pe.sources["owned"].to_json(now())["lastValue"],
+                actual["lastValue"]
+            );
+        }
+        expected["lastValue"] = json!([1]);
+        assert!(pe.reconcile_expired_source("owned", &expected));
     }
 }
