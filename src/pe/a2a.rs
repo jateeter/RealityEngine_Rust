@@ -711,6 +711,19 @@ pub fn default_policy() -> Value {
         "default": { "disposition": "allow", "reason": "default-allow" },
         "rules": [
             {
+                "id": "ask-trigger-approval",
+                "hook": "steps/agentTrigger",
+                "when": {
+                    "field": "extension.dispatch.requiresApproval",
+                    "op": "eq",
+                    "value": true,
+                },
+                "then": {
+                    "disposition": "ask",
+                    "reason": "requires-distinct-approver",
+                },
+            },
+            {
                 "id": "ask-explicit-approval",
                 "hook": "steps/userMessage",
                 "when": {
@@ -724,8 +737,8 @@ pub fn default_policy() -> Value {
                 },
             },
             {
-                "id": "ask-trigger-approval",
-                "hook": "steps/agentTrigger",
+                "id": "ask-explicit-tool-approval",
+                "hook": "steps/toolCallRequest",
                 "when": {
                     "field": "extension.dispatch.requiresApproval",
                     "op": "eq",
@@ -766,6 +779,11 @@ pub struct A2AService {
     dispatches_failed: u64,
     ingress_total: u64,
     ingress_committed: u64,
+    commits_allowed: u64,
+    commits_denied: u64,
+    decisions_allow: u64,
+    decisions_ask: u64,
+    decisions_deny: u64,
     mcp_calls_total: u64,
 }
 
@@ -863,6 +881,11 @@ impl A2AService {
             dispatches_failed: 0,
             ingress_total: 0,
             ingress_committed: 0,
+            commits_allowed: 0,
+            commits_denied: 0,
+            decisions_allow: 0,
+            decisions_ask: 0,
+            decisions_deny: 0,
             mcp_calls_total: 0,
         };
         svc.load_directory(None);
@@ -982,17 +1005,28 @@ impl A2AService {
         })
     }
 
+    /// One policy evaluation, counted by its disposition (SURFACE_SPEC "A2A
+    /// Framework Surface", telemetry; RealityEngine_CI#1226). `defer` and
+    /// `modify` count in none of the three.
+    fn record_disposition(&mut self, decision: &Value) {
+        match decision.get("disposition").and_then(Value::as_str) {
+            Some("allow") => self.decisions_allow += 1,
+            Some("ask") => self.decisions_ask += 1,
+            Some("deny") => self.decisions_deny += 1,
+            _ => {}
+        }
+    }
+
     pub fn status_json(&self) -> Value {
         let mut agents: Vec<&str> = self.directory_agents.keys().map(String::as_str).collect();
         agents.sort_unstable();
-        json!({
+        let mut out = json!({
             "participation": if self.enabled { "active" } else { "not-active" },
             "enabled": self.enabled,
             "reA2aVersion": RE_A2A_VERSION,
             "a2aVersion": A2A_VERSION,
             "acsVersion": ACS_VERSION,
             "policyDigest": self.policy_digest,
-            "policyError": self.policy_error,
             "directory": {
                 "path": self.directory_path,
                 "agentCount": self.directory_agent_count,
@@ -1007,6 +1041,11 @@ impl A2AService {
                 "ingressTotal": self.ingress_total,
                 "ingressCommitted": self.ingress_committed,
                 "mcpCallsTotal": self.mcp_calls_total,
+                "commitsAllowed": self.commits_allowed,
+                "commitsDenied": self.commits_denied,
+                "decisionsAllow": self.decisions_allow,
+                "decisionsAsk": self.decisions_ask,
+                "decisionsDeny": self.decisions_deny,
             },
             "agbom": {
                 "reA2aVersion": RE_A2A_VERSION,
@@ -1014,9 +1053,19 @@ impl A2AService {
                 "acsVersion": ACS_VERSION,
                 "mcpWrapped": true,
                 "tlsProfile": "TLSv1.3",
+                // The transport profile id, beside the negotiated protocol.
+                "boundaryTlsProfile": "re-transport-2026.11",
+                "directoryAgents": agents,
+                "policyDigest": self.policy_digest,
             },
             "instanceUuid": self.instance_uuid,
-        })
+        });
+        // Present only when a configured policy failed to load, never null
+        // (RealityEngine_CI#1226).
+        if let Some(err) = &self.policy_error {
+            out["policyError"] = json!(err);
+        }
+        out
     }
 
     pub fn list_asks(&self, status_filter: Option<&str>) -> Value {
@@ -1375,6 +1424,7 @@ impl A2AService {
             86_400_000,
             None,
         );
+        self.record_disposition(&decision);
         let audit_entry = self.append_session_audit(
             &session_id,
             "steps/agentTrigger",
@@ -1715,6 +1765,7 @@ impl A2AService {
             86_400_000,
             None,
         );
+        self.record_disposition(&decision);
         let audit_entry =
             self.append_session_audit(eff_session, &hook, &eval_payload, &decision, &clock);
         let allowed = decision.get("disposition").and_then(Value::as_str) == Some("allow");
@@ -1980,6 +2031,7 @@ impl A2AService {
             86_400_000,
             None,
         );
+        self.record_disposition(&decision);
         let audit_entry =
             self.append_session_audit(&session_id, &hook, &eval_payload, &decision, &clock);
         let disposition = decision
@@ -2016,6 +2068,7 @@ impl A2AService {
                 86_400_000,
                 None,
             );
+            self.record_disposition(&c_dec);
             let c_audit = self.append_session_audit(
                 &session_id,
                 "steps/memoryStore",
@@ -2025,10 +2078,12 @@ impl A2AService {
             );
             if c_dec.get("disposition").and_then(Value::as_str) == Some("allow") {
                 self.ingress_committed += 1;
+                self.commits_allowed += 1;
                 if let Some(cb) = on_commit_ingress {
                     cb(&commit_vals, ext);
                 }
             } else {
+                self.commits_denied += 1;
                 return (
                     StatusCode::FORBIDDEN,
                     Self::jsonrpc_error(
@@ -2693,6 +2748,79 @@ mod tests {
         assert!(st["telemetry"]["dispatchesTotal"].as_u64().unwrap_or(0) >= 2);
         assert!(st["telemetry"]["mcpCallsTotal"].as_u64().unwrap_or(0) >= 1);
         assert_eq!(st["agbom"]["mcpWrapped"], true);
+    }
+
+    /// RealityEngine_CI#1226 (owner ruling 2026-12-29): the built-in default is
+    /// A2A_FRAMEWORK_SPEC § 7.2's document, pinned by golden vector V-G6.
+    #[test]
+    fn default_policy_is_the_spec_document() {
+        assert_eq!(
+            policy_digest(&default_policy()),
+            "f01637e5cc69704e65bab224499794708f55abb727ef1cdb955190055963d348"
+        );
+        let clock = json!({"instance": "inst-cpp-1-0001", "lamport": 300, "step": 1});
+        for hook in [
+            "steps/agentTrigger",
+            "steps/userMessage",
+            "steps/toolCallRequest",
+            "steps/memoryStore",
+        ] {
+            for req in [true, false] {
+                let payload = json!({
+                    "request": {"requestId": "req-default", "sessionId": "disp-default"},
+                    "caller": {"service": "localLangChainStack"},
+                    "extension": {"dispatch": {"dispatchId": "disp-default", "requiresApproval": req}},
+                });
+                let (rec, _) = evaluate_policy(
+                    Some(&default_policy()),
+                    hook,
+                    &payload,
+                    Some(&clock),
+                    None,
+                    None,
+                    30_000,
+                    86_400_000,
+                    None,
+                );
+                let want = if req && hook != "steps/memoryStore" {
+                    "ask"
+                } else {
+                    "allow"
+                };
+                assert_eq!(rec["disposition"], want, "{hook} requiresApproval={req}");
+            }
+        }
+    }
+
+    /// RealityEngine_CI#1226: a2a/status has exactly SURFACE_SPEC's key sets;
+    /// policyError appears only when a configured policy failed to load.
+    #[test]
+    fn status_shape_is_the_spec_union() {
+        let keys = |v: &Value| {
+            v.as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let mut svc = A2AService::from_environment("inst-rust-status-0001".to_owned(), 5500);
+        svc.policy_error = None;
+        let st = svc.status_json();
+        assert_eq!(
+            keys(&st),
+            "a2aVersion,acsVersion,agbom,directory,enabled,instanceUuid,openSessions,participation,policyDigest,reA2aVersion,telemetry"
+        );
+        assert_eq!(
+            keys(&st["agbom"]),
+            "a2aVersion,acsVersion,boundaryTlsProfile,directoryAgents,mcpWrapped,policyDigest,reA2aVersion,tlsProfile"
+        );
+        assert_eq!(
+            keys(&st["telemetry"]),
+            "commitsAllowed,commitsDenied,decisionsAllow,decisionsAsk,decisionsDeny,dispatchesDelivered,dispatchesFailed,dispatchesParked,dispatchesTotal,ingressCommitted,ingressTotal,mcpCallsTotal"
+        );
+        svc.policy_error = Some("Cannot open RE_A2A_POLICY_PATH".to_owned());
+        assert!(svc.status_json()["policyError"].is_string());
     }
 }
 
