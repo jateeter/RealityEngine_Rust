@@ -1315,143 +1315,169 @@ impl A2AService {
         None
     }
 
-    fn tls_profile_active() -> bool {
-        if std::env::var("RE_TLS")
-            .map(|v| v.trim().eq_ignore_ascii_case("on"))
-            .unwrap_or(false)
-        {
-            return true;
+    /// Counts one dispatch call in exactly one outcome, by the status it
+    /// returns (#1226); `dispatches_total` is counted once in `prepare_dispatch`.
+    fn count_outcome(&mut self, status: &str) {
+        match status {
+            "delivered" => self.dispatches_delivered += 1,
+            "parked" | "pending" => self.dispatches_parked += 1,
+            _ => self.dispatches_failed += 1,
         }
-        std::env::var("RE_TLS_CA")
-            .map(|v| !v.trim().is_empty())
-            .unwrap_or(false)
-            || std::env::var("RE_TLS_CERT")
-                .map(|v| !v.trim().is_empty())
-                .unwrap_or(false)
     }
 
-    #[allow(dead_code)]
+    /// A2A § 7.4: the refusal, if any, of an outbound send under `RE_TLS`
+    /// (checked before sending, never with an injected transport).
+    pub fn tls_refusal(target_url: &str, re_tls_on: bool, lane_ok: bool) -> Option<&'static str> {
+        if !re_tls_on {
+            None
+        } else if !target_url.starts_with("https://") {
+            Some("tls_profile_violation: RE_TLS=on refuses plaintext target URL")
+        } else if !lane_ok {
+            Some("tls_profile_violation: RE_TLS=on requires RE_TLS_CA, RE_TLS_CERT, and RE_TLS_KEY")
+        } else {
+            None
+        }
+    }
+
+    fn re_tls_on() -> bool {
+        std::env::var("RE_TLS")
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "true" | "1"))
+            .unwrap_or(false)
+    }
+
+    /// Fails a prepared dispatch before its send (a TLS refusal), carrying the
+    /// last pre-send `chainHash` (A2A § 7.4).
+    pub fn fail_prepared(
+        &mut self,
+        prepared: &Value,
+        error: &str,
+    ) -> (Value, Option<(String, String)>) {
+        self.count_outcome("failed");
+        let dispatch_id = prepared["dispatchId"].as_str().unwrap_or("").to_owned();
+        (
+            json!({
+                "dispatchId": dispatch_id,
+                "status": "failed",
+                "error": error,
+                "chainHash": prepared["chainHash"],
+            }),
+            Some((dispatch_id, "failed".to_owned())),
+        )
+    }
+
+    /// A2A § 7.3 and § 7.4 (RealityEngine_CI#1229, the C++/LSP model): the
+    /// preconditions, the extension, the five pre-send hooks and the message.
+    /// `Err` is the dispatch's final answer (a refusal or a stop), already
+    /// counted; `Ok` is what `finish_dispatch` needs after the send.
     pub fn prepare_dispatch(&mut self, request: &Value) -> Result<Value, Value> {
+        self.dispatches_total += 1;
+        let early = |svc: &mut Self, out: Value| -> Result<Value, Value> {
+            let st = out["status"].as_str().unwrap_or("failed").to_owned();
+            svc.count_outcome(&st);
+            Err(out)
+        };
         if !request.is_object() {
-            self.dispatches_total += 1;
-            self.dispatches_failed += 1;
-            return Err(
-                json!({ "status": "failed", "error": "dispatch request must be a JSON object" }),
+            return early(
+                self,
+                json!({ "status": "failed", "error": "dispatch request must be an object" }),
             );
         }
-        let agent_id = request
-            .get("agentId")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let req_target_url = request
-            .get("targetUrl")
-            .or_else(|| request.get("url"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("")
-            .to_owned();
-        let skill = request
-            .get("skill")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("perception-dispatch")
-            .to_owned();
-        let session_id = request
-            .get("contextId")
-            .or_else(|| request.get("sessionId"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("default")
-            .to_owned();
-        let preparer = request
-            .get("preparer")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&self.instance_uuid)
-            .to_owned();
-        let requires_approval = request
-            .get("requiresApproval")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let attempt = request
-            .get("attempt")
-            .and_then(Value::as_u64)
-            .filter(|&a| a > 0)
-            .unwrap_or(1);
-
-        let agent_meta = self.resolve_agent(&agent_id).cloned();
-        let target_url = if !req_target_url.is_empty() {
-            req_target_url
-        } else {
-            agent_meta
-                .as_ref()
-                .and_then(|m| m.get("url"))
+        let text = |key: &str| {
+            request
+                .get(key)
                 .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned()
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
         };
+        let Some(dispatch_id) = text("dispatchId") else {
+            return early(
+                self,
+                json!({ "status": "failed", "error": "dispatchId is required" }),
+            );
+        };
+        let attempt = request.get("attempt").and_then(Value::as_i64).unwrap_or(1);
+        let agent_id = text("agentId").unwrap_or_default();
+        let target_url = text("targetUrl")
+            .or_else(|| {
+                self.resolve_agent(&agent_id)
+                    .and_then(|m| m.get("url"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            })
+            .unwrap_or_default();
+        if target_url.is_empty() {
+            return early(
+                self,
+                json!({ "dispatchId": dispatch_id, "status": "failed", "error": "agent_directory_unresolved" }),
+            );
+        }
+        let uuid = self.instance_uuid.clone();
+        let preparer = text("preparer").unwrap_or_else(|| uuid.clone());
+        let skill = text("skill").unwrap_or_else(|| "respond".to_owned());
+        let prompt = text("prompt").unwrap_or_else(|| "Execute RealityEngine step".to_owned());
+        let context_id = text("contextId").unwrap_or_else(|| format!("re:{uuid}:{dispatch_id}"));
+        let message_id = format!("re:{uuid}:{dispatch_id}:{attempt}");
 
-        self.dispatches_total += 1;
-        self.sequence_counter += 1;
-        let seq = self.sequence_counter;
-        let dispatch_id = request
-            .get("dispatchId")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| format!("disp-{seq}"));
-        let now = now_ms() as i64;
-        let clock = json!({ "instance": self.instance_uuid, "lamport": seq, "step": seq });
-        let ext_disp = json!({
-            "dispatchId": dispatch_id,
-            "preparer": preparer,
-            "requiresApproval": requires_approval,
-            "agentId": agent_id,
-            "skill": skill,
-            "instanceUuid": self.instance_uuid,
-        });
-        let prompt = request
-            .get("prompt")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Execute RealityEngine step");
-        let message_id = format!("re:{}:{dispatch_id}:{attempt}", self.instance_uuid);
-        // A2A § 7.3 (RealityEngine_CI#1229): the five pre-send hooks in order,
-        // each decided against the same payload with requestId
-        // <messageId>:<hook>. allow goes on, modify carries its redaction
-        // forward, and deny, ask or defer stops the dispatch at that hook; a
-        // hook not reached is not recorded.
+        let mut extension = request
+            .get("extension")
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        if extension.get("profile").is_none() {
+            extension["profile"] = json!(["dispatch"]);
+        }
+        let mut disp_obj = extension
+            .get("dispatch")
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        disp_obj["instanceUuid"] = json!(uuid);
+        disp_obj["dispatchId"] = json!(dispatch_id);
+        disp_obj["skill"] = json!(skill);
+        disp_obj["preparer"] = json!(preparer);
+        if let Some(ra) = request.get("requiresApproval").filter(|v| v.is_boolean()) {
+            disp_obj["requiresApproval"] = ra.clone();
+        }
+        extension["dispatch"] = disp_obj;
+        if extension.get("context").is_none() {
+            extension["context"] = json!({ "scope": "dispatch", "contextId": context_id });
+        }
+        if Self::contains_forbidden_token_key(&extension) {
+            return early(
+                self,
+                json!({ "dispatchId": dispatch_id, "status": "failed", "error": "token_in_extension_forbidden" }),
+            );
+        }
+
+        // § 7.3: the five pre-send hooks in order, each decided against the
+        // same payload with requestId <messageId>:<hook>. allow goes on, modify
+        // carries its redaction forward, and deny, ask or defer stops the
+        // dispatch at that hook; a hook not reached is not recorded.
         let mut payload = json!({
-            "request": {
-                "sessionId": session_id,
-                "nonce": request.get("nonce").and_then(Value::as_str).unwrap_or(""),
-                "timestampMs": now,
-            },
+            "request": { "sessionId": dispatch_id, "nonce": "", "timestampMs": now_ms() as i64 },
             "caller": request.get("caller").filter(|v| v.is_object()).cloned().unwrap_or(json!({ "service": "perception-engine" })),
             "target": { "agentId": agent_id, "url": target_url },
             "prompt": { "text": prompt },
-            "extension": { "dispatch": ext_disp },
+            "extension": extension,
         });
+        let mut send_prompt = prompt.clone();
         let mut decision = Value::Null;
-        let mut audit_entry = Value::Null;
+        let mut open_entry = Value::Null;
         let mut disposition = "allow".to_owned();
         let mut stop_hook = "";
-        for (i, hook) in EGRESS_PRE_SEND_HOOKS.iter().enumerate() {
-            let hook_clock = if i == 0 {
-                clock.clone()
-            } else {
-                self.sequence_counter += 1;
-                let n = self.sequence_counter;
-                json!({ "instance": self.instance_uuid, "lamport": n, "step": n })
-            };
+        for hook in EGRESS_PRE_SEND_HOOKS {
+            self.sequence_counter += 1;
+            let n = self.sequence_counter;
+            let clock = json!({ "instance": uuid, "lamport": n, "step": n });
             let mut eval_payload = payload.clone();
             eval_payload["request"]["requestId"] = json!(format!("{message_id}:{hook}"));
+            let now = now_ms() as i64;
             let (d, effective) = evaluate_policy(
                 self.policy.as_ref(),
                 hook,
                 &eval_payload,
-                Some(&hook_clock),
+                Some(&clock),
                 None,
                 Some(now),
                 30_000,
@@ -1459,8 +1485,7 @@ impl A2AService {
                 None,
             );
             self.record_disposition(&d);
-            audit_entry =
-                self.append_session_audit(&session_id, hook, &eval_payload, &d, &hook_clock);
+            open_entry = self.append_session_audit(&dispatch_id, hook, &eval_payload, &d, &clock);
             disposition = d
                 .get("disposition")
                 .and_then(Value::as_str)
@@ -1469,6 +1494,9 @@ impl A2AService {
             decision = d;
             if disposition == "modify" {
                 payload = effective;
+                if let Some(t) = payload["prompt"]["text"].as_str() {
+                    send_prompt = t.to_owned();
+                }
                 continue;
             }
             if matches!(disposition.as_str(), "deny" | "ask" | "defer") {
@@ -1476,233 +1504,213 @@ impl A2AService {
                 break;
             }
         }
-        if disposition == "ask" {
-            let ask_id = format!("ask-{seq}");
-            self.asks.insert(
-                ask_id.clone(),
-                json!({
-                    "askId": ask_id,
-                    "dispatchId": dispatch_id,
-                    "sessionId": session_id,
-                    "hook": stop_hook,
-                    "reason": decision.get("reason").cloned().unwrap_or(json!("")),
-                    "requestHash": audit_entry.get("requestHash").cloned().unwrap_or(Value::Null),
-                    "policyDigest": decision.get("policyDigest").cloned().unwrap_or(Value::Null),
-                    "preparer": preparer,
-                    "status": "pending",
-                }),
-            );
-            self.ask_order.push_back(ask_id.clone());
-            while self.ask_order.len() > 256 {
-                if let Some(old) = self.ask_order.pop_front() {
-                    self.asks.remove(&old);
-                }
+        let chain_hash = open_entry.get("chainHash").cloned().unwrap_or(Value::Null);
+        match disposition.as_str() {
+            "deny" => {
+                let reason = decision.get("reason").and_then(Value::as_str).unwrap_or("");
+                return early(
+                    self,
+                    json!({
+                        "dispatchId": dispatch_id,
+                        "status": "failed",
+                        "error": format!("acs:deny:{stop_hook}:{reason}"),
+                        "chainHash": chain_hash,
+                        "decision": decision,
+                    }),
+                );
             }
-            self.dispatches_parked += 1;
-            return Err(json!({
-                "status": "parked",
-                "dispatchId": dispatch_id,
-                "askId": ask_id,
-                "decision": decision,
-                "audit": audit_entry,
-            }));
-        }
-        if disposition == "defer" {
-            self.dispatches_parked += 1;
-            return Err(json!({
-                "status": "parked",
-                "dispatchId": dispatch_id,
-                "decision": decision,
-                "audit": audit_entry,
-            }));
-        }
-        if disposition == "deny" {
-            self.dispatches_failed += 1;
-            let reason = decision.get("reason").and_then(Value::as_str).unwrap_or("");
-            return Err(json!({
-                "status": "failed",
-                "dispatchId": dispatch_id,
-                "error": format!("acs:deny:{stop_hook}:{reason}"),
-                "decision": decision,
-                "audit": audit_entry,
-            }));
-        }
-
-        if target_url.is_empty() {
-            self.dispatches_failed += 1;
-            return Err(json!({
-                "status": "failed",
-                "dispatchId": dispatch_id,
-                "error": "missing_target_url",
-                "audit": audit_entry,
-            }));
+            "ask" | "defer" => {
+                let mut parked = json!({
+                    "dispatchId": dispatch_id,
+                    "status": "parked",
+                    "chainHash": chain_hash,
+                    "decision": decision,
+                });
+                if disposition == "ask" {
+                    let ask_id = format!("ask-{}", self.sequence_counter);
+                    self.asks.insert(
+                        ask_id.clone(),
+                        json!({
+                            "askId": ask_id,
+                            "dispatchId": dispatch_id,
+                            "sessionId": dispatch_id,
+                            "hook": stop_hook,
+                            "reason": decision.get("reason").cloned().unwrap_or(json!("")),
+                            "requestHash": open_entry.get("requestHash").cloned().unwrap_or(Value::Null),
+                            "policyDigest": decision.get("policyDigest").cloned().unwrap_or(Value::Null),
+                            "preparer": preparer,
+                            "status": "pending",
+                        }),
+                    );
+                    self.ask_order.push_back(ask_id.clone());
+                    while self.ask_order.len() > 256 {
+                        if let Some(old) = self.ask_order.pop_front() {
+                            self.asks.remove(&old);
+                        }
+                    }
+                    parked["askId"] = json!(ask_id);
+                }
+                return early(self, parked);
+            }
+            _ => {}
         }
 
-        let agent_mtls = agent_meta
-            .as_ref()
-            .and_then(|m| m.get("mtls"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let tls_required = Self::tls_profile_active() || agent_mtls;
-        if tls_required && !target_url.to_ascii_lowercase().starts_with("https://") {
-            self.dispatches_failed += 1;
-            return Err(json!({
-                "status": "failed",
-                "dispatchId": dispatch_id,
-                "error": "tls_profile_violation: HTTPS required when RE_TLS=on or mtls=true",
-                "audit": audit_entry,
-            }));
-        }
-
-        let parts = request
-            .get("parts")
-            .filter(|v| v.is_array())
-            .cloned()
-            .or_else(|| request.get("payload").map(|p| json!([{ "data": p }])))
-            .unwrap_or_else(|| json!([]));
+        // § 7.4: the message.
+        let extension = payload["extension"].clone();
         let rpc = json!({
             "jsonrpc": "2.0",
             "id": message_id,
-            "method": "message/send",
+            "method": "SendMessage",
             "params": {
                 "message": {
                     "messageId": message_id,
-                    "contextId": session_id,
-                    "role": "user",
-                    "parts": parts,
-                    "metadata": {
-                        RE_EXTENSION_URI: {
-                            "dispatch": {
-                                "dispatchId": dispatch_id,
-                                "preparer": preparer,
-                                "instanceUuid": self.instance_uuid,
-                                "agentId": agent_id,
-                                "skill": skill,
-                            },
-                            "context": { "scope": "dispatch", "contextId": session_id },
-                        }
-                    }
-                }
+                    "role": "ROLE_USER",
+                    "contextId": context_id,
+                    "parts": [{ "text": send_prompt }],
+                    "metadata": { RE_EXTENSION_URI: extension },
+                },
+                "configuration": {},
             }
         });
+        let endpoint = if target_url.ends_with('/') {
+            format!("{target_url}a2a")
+        } else {
+            format!("{target_url}/a2a")
+        };
         Ok(json!({
             "dispatchId": dispatch_id,
-            "sessionId": session_id,
             "messageId": message_id,
+            "contextId": context_id,
             "targetUrl": target_url,
-            "tlsRequired": tls_required,
+            "endpoint": endpoint,
             "rpc": rpc,
-            "audit": audit_entry,
+            "chainHash": chain_hash,
         }))
     }
 
-    #[allow(dead_code)]
+    /// A2A § 7.4: the reply's state maps to the ledger status, then
+    /// `steps/toolCallResult` is decided once and the result object returned.
     pub fn finish_dispatch(
         &mut self,
         prepared: &Value,
         resp_result: Result<Value, String>,
     ) -> (Value, Option<(String, String)>) {
-        let dispatch_id = prepared
-            .get("dispatchId")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let session_id = prepared
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .unwrap_or("default")
-            .to_owned();
-        let message_id = prepared
-            .get("messageId")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let target_url = prepared
-            .get("targetUrl")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let rpc = prepared.get("rpc").cloned().unwrap_or(json!({}));
-
-        let resp_json = match resp_result {
+        let dispatch_id = prepared["dispatchId"].as_str().unwrap_or("").to_owned();
+        let message_id = prepared["messageId"].as_str().unwrap_or("").to_owned();
+        let context_id = prepared["contextId"].as_str().unwrap_or("").to_owned();
+        let target_url = prepared["targetUrl"].as_str().unwrap_or("").to_owned();
+        let resp = match resp_result {
             Ok(v) => v,
             Err(err) => {
-                self.dispatches_failed += 1;
+                self.count_outcome("failed");
                 return (
                     json!({
-                        "status": "failed",
                         "dispatchId": dispatch_id,
-                        "messageId": message_id,
-                        "targetUrl": target_url,
-                        "error": format!("transport_error: {err}"),
-                        "audit": prepared.get("audit").cloned().unwrap_or(Value::Null),
+                        "status": "failed",
+                        "error": format!("a2a:transport:{err}"),
+                        "chainHash": prepared["chainHash"],
                     }),
                     Some((dispatch_id, "failed".to_owned())),
                 );
             }
         };
-
-        let has_rpc_err = resp_json.get("error").is_some_and(|e| !e.is_null());
-        let state_str = resp_json
+        let mut ledger_status = "failed";
+        let mut err_msg = String::new();
+        let mut task_id = String::new();
+        let mut out_context_id = context_id.clone();
+        let task_obj = resp
             .get("result")
             .and_then(|r| r.get("task"))
-            .and_then(|t| t.get("status"))
-            .and_then(|s| s.get("state"))
-            .or_else(|| {
-                resp_json
-                    .get("result")
-                    .and_then(|r| r.get("status"))
-                    .and_then(|s| s.get("state"))
-            })
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let mapped_status = if has_rpc_err
-            || matches!(
-                state_str,
-                "TASK_STATE_FAILED" | "TASK_STATE_CANCELED" | "TASK_STATE_REJECTED"
-            ) {
-            "failed"
-        } else if matches!(
-            state_str,
-            "TASK_STATE_INPUT_REQUIRED" | "TASK_STATE_AUTH_REQUIRED"
-        ) {
-            "parked"
+            .filter(|t| t.is_object())
+            .cloned();
+        if let Some(task) = &task_obj {
+            task_id = task["id"].as_str().unwrap_or("").to_owned();
+            if let Some(c) = task["contextId"].as_str().filter(|c| !c.is_empty()) {
+                out_context_id = c.to_owned();
+            }
+            let st = task["status"]["state"].as_str().unwrap_or("");
+            match st {
+                "TASK_STATE_COMPLETED" | "completed" => ledger_status = "delivered",
+                "TASK_STATE_INPUT_REQUIRED" | "input-required" => ledger_status = "parked",
+                "TASK_STATE_CANCELED" | "canceled" => err_msg = "a2a:canceled".to_owned(),
+                "TASK_STATE_REJECTED" | "rejected" => err_msg = "a2a:rejected".to_owned(),
+                other => err_msg = format!("a2a:failed:{other}"),
+            }
+        } else if let Some(e) = resp.get("error").filter(|e| e.is_object()) {
+            err_msg = format!(
+                "a2a:rpc:{}",
+                e.get("message")
+                    .and_then(Value::as_str)
+                    .filter(|m| !m.is_empty())
+                    .unwrap_or("error")
+            );
         } else {
-            "delivered"
-        };
-
-        match mapped_status {
-            "delivered" => self.dispatches_delivered += 1,
-            "parked" => self.dispatches_parked += 1,
-            _ => self.dispatches_failed += 1,
+            err_msg = "a2a:http:200".to_owned();
         }
+
         self.sequence_counter += 1;
-        let s2 = self.sequence_counter;
-        let clock2 = json!({ "instance": self.instance_uuid, "lamport": s2, "step": s2 });
-        let rec2 = json!({
-            "hook": "steps/dispatchDelivery",
-            "disposition": if mapped_status == "failed" { "deny" } else { "allow" },
-            "reason": mapped_status,
-            "policyDigest": self.policy_digest.as_deref().unwrap_or(GENESIS_PREV_HASH),
-            "requestId": message_id,
-            "sessionId": session_id,
-            "clock": clock2,
+        let n = self.sequence_counter;
+        let r_clock = json!({ "instance": self.instance_uuid, "lamport": n, "step": n });
+        let r_now = now_ms() as i64;
+        let r_payload = json!({
+            "request": {
+                "requestId": format!("{message_id}:result"),
+                "sessionId": dispatch_id,
+                "nonce": "",
+                "timestampMs": r_now,
+            },
+            "ledgerStatus": ledger_status,
         });
-        let delivery_audit =
-            self.append_session_audit(&session_id, "steps/dispatchDelivery", &rpc, &rec2, &clock2);
-        (
-            json!({
-                "status": mapped_status,
-                "dispatchId": dispatch_id,
-                "messageId": message_id,
-                "targetUrl": target_url,
-                "response": resp_json,
-                "audit": delivery_audit,
-            }),
-            Some((dispatch_id, mapped_status.to_owned())),
-        )
+        let (r_decision, _) = evaluate_policy(
+            self.policy.as_ref(),
+            "steps/toolCallResult",
+            &r_payload,
+            Some(&r_clock),
+            None,
+            Some(r_now),
+            30_000,
+            86_400_000,
+            None,
+        );
+        self.record_disposition(&r_decision);
+        let seal = self.append_session_audit(
+            &dispatch_id,
+            "steps/toolCallResult",
+            &r_payload,
+            &r_decision,
+            &r_clock,
+        );
+        if r_decision.get("disposition").and_then(Value::as_str) != Some("allow") {
+            ledger_status = "failed";
+            err_msg = "acs:deny:steps/toolCallResult".to_owned();
+        }
+        self.count_outcome(ledger_status);
+        let chain_hash = seal.get("chainHash").cloned().unwrap_or(Value::Null);
+        let mut out = json!({
+            "dispatchId": dispatch_id,
+            "status": ledger_status,
+            "messageId": message_id,
+            "contextId": out_context_id,
+            "taskId": task_id,
+            "chainHash": chain_hash,
+            "providerReceipt": {
+                "externalRunId": task_id,
+                "contextId": out_context_id,
+                "agentUrl": target_url,
+                "chainHash": chain_hash,
+            },
+        });
+        if !err_msg.is_empty() {
+            out["error"] = json!(err_msg);
+        }
+        if let Some(task) = task_obj {
+            out["task"] = task;
+        }
+        (out, Some((dispatch_id, ledger_status.to_owned())))
     }
 
+    /// The dispatch with an injected transport (tests), or the TLS refusals
+    /// when none is given: a live send needs the async `dispatch_a2a`.
     #[allow(dead_code)]
     pub fn dispatch_a2a_with_transport<F>(
         &mut self,
@@ -1726,36 +1734,25 @@ impl A2AService {
                 return early;
             }
         };
-        let target_url = prep
-            .get("targetUrl")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let tls_required = prep
-            .get("tlsRequired")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let rpc = prep.get("rpc").cloned().unwrap_or(json!({}));
+        let target_url = prep["targetUrl"].as_str().unwrap_or("").to_owned();
+        let rpc = prep["rpc"].clone();
         let headers = [("A2A-Version", "1.0"), ("A2A-Extensions", RE_EXTENSION_URI)];
-        let resp = match transport {
-            Some(tx) => tx(&target_url, &headers, &rpc),
+        let (out, upd) = match transport {
+            Some(tx) => {
+                let resp = tx(&target_url, &headers, &rpc);
+                self.finish_dispatch(&prep, resp)
+            }
             None => {
-                if tls_required
-                    && std::env::var("RE_TLS")
-                        .map(|v| v.trim().eq_ignore_ascii_case("on"))
-                        .unwrap_or(false)
-                    && crate::tls::Settings::serving().is_err()
-                {
-                    Err(
-                        "tls_profile_violation: missing mTLS RE_TLS_* config under RE_TLS=on"
-                            .to_owned(),
-                    )
-                } else {
-                    Err("live HTTP transport requires async dispatch_a2a".to_owned())
+                let lane_ok = crate::tls::Settings::serving().is_ok_and(|s| s.is_some());
+                match Self::tls_refusal(&target_url, Self::re_tls_on(), lane_ok) {
+                    Some(refusal) => self.fail_prepared(&prep, refusal),
+                    None => self.finish_dispatch(
+                        &prep,
+                        Err("live HTTP transport requires async dispatch_a2a".to_owned()),
+                    ),
                 }
             }
         };
-        let (out, upd) = self.finish_dispatch(&prep, resp);
         if let (Some(cb), Some((d, st))) = (on_dispatch, upd) {
             cb(&d, &st);
         }
@@ -2332,42 +2329,30 @@ pub(crate) async fn dispatch_a2a(pe: &SharedPe, request: &Value) -> Result<Value
             }
         }
     };
-    let target_url = prep
-        .get("targetUrl")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    let tls_required = prep
-        .get("tlsRequired")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let rpc = prep.get("rpc").cloned().unwrap_or_else(|| json!({}));
-
-    let resp_res = if tls_required
-        && std::env::var("RE_TLS")
-            .map(|v| v.trim().eq_ignore_ascii_case("on"))
-            .unwrap_or(false)
-        && !crate::tls::lane_on()
-    {
-        Err("tls_profile_violation: missing RE_TLS_CA/RE_TLS_CERT under RE_TLS=on".to_owned())
+    let target_url = prep["targetUrl"].as_str().unwrap_or("").to_owned();
+    let lane_ok = crate::tls::lane_on();
+    let refusal = A2AService::tls_refusal(&target_url, A2AService::re_tls_on(), lane_ok);
+    let (out, upd) = if let Some(refusal) = refusal {
+        let mut guard = a2a.lock().map_err(|_| "a2a lock poisoned".to_owned())?;
+        guard.fail_prepared(&prep, refusal)
     } else {
+        // § 7.4: POST to <targetUrl>/a2a.
+        let endpoint = prep["endpoint"].as_str().unwrap_or("").to_owned();
+        let rpc = prep["rpc"].clone();
         let hdrs = [
             ("A2A-Version", "1.0".to_owned()),
             ("A2A-Extensions", RE_EXTENSION_URI.to_owned()),
         ];
-        super::client::request(
+        let resp_res = super::client::request(
             axum::http::Method::POST,
-            &target_url,
+            &endpoint,
             &hdrs,
             Some(rpc.to_string()),
         )
         .await
         .and_then(|bytes| {
             serde_json::from_slice::<Value>(&bytes).map_err(|e| format!("invalid JSON: {e}"))
-        })
-    };
-
-    let (out, upd) = {
+        });
         let mut guard = a2a.lock().map_err(|_| "a2a lock poisoned".to_owned())?;
         guard.finish_dispatch(&prep, resp_res)
     };
@@ -2919,9 +2904,10 @@ mod tests {
         };
         let before = svc.decisions_allow;
         assert_eq!(dispatch(&mut svc, "respond")["status"], "delivered");
-        assert!(
-            svc.decisions_allow - before >= 5,
-            "all-allow decides every pre-send hook"
+        assert_eq!(
+            svc.decisions_allow - before,
+            6,
+            "all-allow decides the five pre-send hooks and toolCallResult"
         );
         for (i, h) in EGRESS_PRE_SEND_HOOKS.iter().enumerate() {
             let short = h.trim_start_matches("steps/");
@@ -2950,6 +2936,65 @@ mod tests {
             dispatch(&mut svc, "modify@userMessage")["error"],
             "acs:deny:steps/toolCallRequest:saw-redacted-prompt"
         );
+        // § 7.4: the message, the reply mapping, toolCallResult and the result object.
+        for (state, status, error) in [
+            ("TASK_STATE_COMPLETED", "delivered", None),
+            ("TASK_STATE_INPUT_REQUIRED", "parked", None),
+            ("TASK_STATE_CANCELED", "failed", Some("a2a:canceled")),
+            ("TASK_STATE_REJECTED", "failed", Some("a2a:rejected")),
+            (
+                "TASK_STATE_WORKING",
+                "failed",
+                Some("a2a:failed:TASK_STATE_WORKING"),
+            ),
+        ] {
+            let mut sent = Value::Null;
+            let out = svc.dispatch_a2a_with_transport(
+                &json!({ "dispatchId": format!("disp-1229-{state}"), "targetUrl": "https://agent.localhost/a2a" }),
+                None,
+                Some(|_: &str, _: &[(&str, &str)], rpc: &Value| {
+                    sent = rpc.clone();
+                    Ok(json!({ "jsonrpc": "2.0", "id": rpc["id"],
+                        "result": { "task": { "id": format!("t-{state}"), "status": { "state": state } } } }))
+                }),
+            );
+            assert_eq!(out["status"], status, "reply {state}");
+            assert_eq!(out["error"].as_str(), error, "reply {state}");
+            assert_eq!(out["taskId"], format!("t-{state}"));
+            assert_eq!(out["providerReceipt"]["externalRunId"], out["taskId"]);
+            assert_eq!(out["providerReceipt"]["chainHash"], out["chainHash"]);
+            assert_eq!(sent["method"], "SendMessage");
+            assert_eq!(sent["params"]["message"]["role"], "ROLE_USER");
+            assert_eq!(
+                sent["params"]["message"]["parts"][0]["text"],
+                "Execute RealityEngine step"
+            );
+        }
+        assert_eq!(
+            svc.dispatch_a2a_with_transport::<fn(&str, &[(&str, &str)], &Value) -> Result<Value, String>>(
+                &json!({ "targetUrl": "https://agent.localhost/a2a" }), None, None)["error"],
+            "dispatchId is required"
+        );
+        assert_eq!(
+            svc.dispatch_a2a_with_transport::<fn(&str, &[(&str, &str)], &Value) -> Result<Value, String>>(
+                &json!({ "dispatchId": "d-x", "agentId": "nobody" }), None, None)["error"],
+            "agent_directory_unresolved"
+        );
+        svc.policy = Some(json!({ "policyVersion": "re-a2a-policy-v0.1",
+            "default": { "disposition": "allow", "reason": "default-allow" },
+            "rules": [{ "id": "deny-result", "hook": "steps/toolCallResult",
+                "when": { "field": "ledgerStatus", "op": "eq", "value": "delivered" },
+                "then": { "disposition": "deny", "reason": "no-results" } }] }));
+        let denied = svc.dispatch_a2a_with_transport(
+            &json!({ "dispatchId": "d-deny-result", "targetUrl": "https://agent.localhost/a2a" }),
+            None,
+            Some(|_: &str, _: &[(&str, &str)], rpc: &Value| {
+                Ok(json!({ "jsonrpc": "2.0", "id": rpc["id"],
+                    "result": { "task": { "id": "t", "status": { "state": "TASK_STATE_COMPLETED" } } } }))
+            }),
+        );
+        assert_eq!(denied["status"], "failed");
+        assert_eq!(denied["error"], "acs:deny:steps/toolCallResult");
     }
 }
 
