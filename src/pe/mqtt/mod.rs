@@ -322,6 +322,39 @@ fn trigger_push(pe: &SharedPe) {
 }
 
 impl PerceptionEngine {
+    /// Enabling the bridge is the MQTT integration registering, so it declares
+    /// the sources its rules fix, inactive, before any message
+    /// (RealityEngine_CI#163, #1199). An existing source is left alone;
+    /// `feed_mqtt` finds it by sensor id and the value earns its activity.
+    /// Returns how many were declared.
+    fn declare_mqtt(&mut self, declarable: &[mapping::Declarable]) -> usize {
+        let mut declared = 0;
+        for d in declarable {
+            if self.sensor_by_id(&d.sensor_id).is_some() {
+                continue;
+            }
+            self.add_source(sources::Source {
+                id: String::new(),
+                name: format!("mqtt:{}", d.topic),
+                region: sources::Region {
+                    offset: d.offset,
+                    length: d.length,
+                },
+                active: false,
+                activated_at: 0,
+                detail: sources::Detail::Sensor {
+                    sensor_id: d.sensor_id.clone(),
+                    last_value: Vec::new(),
+                    last_updated: None,
+                    ttl_ms: if d.ttl_ms > 0 { d.ttl_ms } else { 30000 },
+                    origin: "mqtt".to_owned(),
+                },
+            });
+            declared += 1;
+        }
+        declared
+    }
+
     /// C++ `feed_mqtt_signal`: the value for the sensor `sensor_id`, or a
     /// sensor registered for it (`mqtt:<topic>`, live from the value), and
     /// the `mqtt-ingest` announcement.
@@ -480,17 +513,18 @@ pub(crate) fn start_from_environment(pe: &SharedPe) {
     let Some((config, registry)) = from_environment() else {
         return;
     };
-    eprintln!(
-        "MQTT bridge enabled — broker={}:{}, mappings={}",
-        config.host,
-        config.port,
-        registry.len()
-    );
+    let (host, port, mappings) = (config.host.clone(), config.port, registry.len());
+    let declarable = registry.declarable();
     let bridge = Bridge::new(config, registry, pe);
     bridge.start();
+    let mut declared = 0;
     if let Ok(mut state) = pe.write() {
         state.mqtt = Some(bridge);
+        declared = state.declare_mqtt(&declarable);
     }
+    eprintln!(
+        "MQTT bridge enabled — broker={host}:{port}, mappings={mappings}, declared={declared}"
+    );
 }
 
 /// The routes' overlap switch: exactly `1` or `true`.
@@ -516,6 +550,7 @@ fn registry_from(root: &Value) -> Result<Registry, (StatusCode, Json<Value>)> {
 /// started: the answer `enable` and `PUT mappings` give.
 fn install(pe: &SharedPe, config: client::Config, registry: Registry) -> Answer {
     let warnings = registry.validate_overlaps(overlap_allowed());
+    let declarable = registry.declarable();
     let bridge = Bridge::new(config, registry, pe);
     {
         let mut state = write(pe)?;
@@ -523,6 +558,7 @@ fn install(pe: &SharedPe, config: client::Config, registry: Registry) -> Answer 
             old.stop();
         }
         state.mqtt = Some(Arc::clone(&bridge));
+        state.declare_mqtt(&declarable);
     }
     bridge.start();
     Ok(Json(json!({
@@ -648,6 +684,62 @@ mod tests {
             status,
             serde_json::from_slice(&bytes).unwrap_or(Value::Null),
         )
+    }
+
+    /// #1199: enable declares every rule that fixes its own topic and sensor
+    /// id, inactive, before any message; a wildcard rule waits for first
+    /// signal; a value earns activity; a second enable declares nothing new.
+    #[tokio::test]
+    async fn enable_declares_the_fixed_sources() {
+        let pe = Arc::new(RwLock::new(PerceptionEngine::new(8)));
+        let app = router(Arc::clone(&pe));
+        let registry = json!({ "mappings": [
+            {"id": "fixed", "topicFilter": "site/a/temp", "sensorIdTemplate": "a.temp",
+             "region": {"offset": 2, "length": 1}, "ttlMs": 5000, "pushMode": "manual"},
+            {"id": "plus", "topicFilter": "site/+/temp", "sensorIdTemplate": "x.temp",
+             "region": {"offset": 3, "length": 1}, "pushMode": "manual"},
+            {"id": "capture", "topicFilter": "site/b/temp", "sensorIdTemplate": "b.{1}",
+             "region": {"offset": 4, "length": 1}, "pushMode": "manual"},
+            {"id": "bare", "topicFilter": "site/c/temp",
+             "region": {"offset": 5, "length": 1}, "pushMode": "manual"},
+        ]});
+        let enable = json!({"brokerUrl": "mqtt://127.0.0.1:1", "mappings": registry});
+        let (status, _) = send(&app, "POST", "/api/mqtt/enable", Some(enable.clone())).await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, sources) = send(&app, "GET", "/api/sources", None).await;
+        let mut declared: Vec<(Value, Value, Value)> = sources["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                (
+                    s["name"].clone(),
+                    s["sensorId"].clone(),
+                    s["active"].clone(),
+                )
+            })
+            .collect();
+        declared.sort_by_key(|t| t.1.to_string());
+        assert_eq!(
+            declared,
+            vec![
+                (json!("mqtt:site/a/temp"), json!("a.temp"), json!(false)),
+                (
+                    json!("mqtt:site/c/temp"),
+                    json!("site/c/temp"),
+                    json!(false)
+                ),
+            ]
+        );
+        let (status, _) = send(&app, "POST", "/api/mqtt/enable", Some(enable)).await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, again) = send(&app, "GET", "/api/sources", None).await;
+        assert_eq!(again["sources"].as_array().unwrap().len(), 2);
+
+        let bridge = pe.read().unwrap().mqtt.clone().unwrap();
+        bridge.on_message("site/a/temp", b"0.5");
+        let sensor = pe.read().unwrap().sensor_by_id("a.temp").unwrap();
+        assert!(sensor.active, "the first value earns activity");
     }
 
     /// Enable with a broker that is not there, deliver messages as the
