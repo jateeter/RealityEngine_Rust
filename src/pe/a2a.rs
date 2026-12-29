@@ -29,6 +29,14 @@ const FORBIDDEN_POLICY_FIELDS: &[&str] = &[
     "slaSeconds",
 ];
 
+/// A2A § 7.3's normative pre-send order (RealityEngine_CI#1229).
+const EGRESS_PRE_SEND_HOOKS: &[&str] = &[
+    "steps/sessionStart",
+    "steps/agentTrigger",
+    "steps/userMessage",
+    "steps/turnStart",
+    "steps/toolCallRequest",
+];
 const VALID_OPS: &[&str] = &["eq", "ne", "in", "notIn", "prefix", "exists", "absent"];
 
 const IMMUTABLE_MODIFY_PREFIXES: &[&str] = &[
@@ -1403,39 +1411,71 @@ impl A2AService {
             "skill": skill,
             "instanceUuid": self.instance_uuid,
         });
-        let eval_payload = json!({
+        let prompt = request
+            .get("prompt")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Execute RealityEngine step");
+        let message_id = format!("re:{}:{dispatch_id}:{attempt}", self.instance_uuid);
+        // A2A § 7.3 (RealityEngine_CI#1229): the five pre-send hooks in order,
+        // each decided against the same payload with requestId
+        // <messageId>:<hook>. allow goes on, modify carries its redaction
+        // forward, and deny, ask or defer stops the dispatch at that hook; a
+        // hook not reached is not recorded.
+        let mut payload = json!({
             "request": {
-                "requestId": format!("trig-{dispatch_id}-{attempt}"),
                 "sessionId": session_id,
                 "nonce": request.get("nonce").and_then(Value::as_str).unwrap_or(""),
                 "timestampMs": now,
             },
             "caller": request.get("caller").filter(|v| v.is_object()).cloned().unwrap_or(json!({ "service": "perception-engine" })),
+            "target": { "agentId": agent_id, "url": target_url },
+            "prompt": { "text": prompt },
             "extension": { "dispatch": ext_disp },
         });
-        let (decision, _) = evaluate_policy(
-            self.policy.as_ref(),
-            "steps/agentTrigger",
-            &eval_payload,
-            Some(&clock),
-            None,
-            Some(now),
-            30_000,
-            86_400_000,
-            None,
-        );
-        self.record_disposition(&decision);
-        let audit_entry = self.append_session_audit(
-            &session_id,
-            "steps/agentTrigger",
-            &eval_payload,
-            &decision,
-            &clock,
-        );
-        let disposition = decision
-            .get("disposition")
-            .and_then(Value::as_str)
-            .unwrap_or("deny");
+        let mut decision = Value::Null;
+        let mut audit_entry = Value::Null;
+        let mut disposition = "allow".to_owned();
+        let mut stop_hook = "";
+        for (i, hook) in EGRESS_PRE_SEND_HOOKS.iter().enumerate() {
+            let hook_clock = if i == 0 {
+                clock.clone()
+            } else {
+                self.sequence_counter += 1;
+                let n = self.sequence_counter;
+                json!({ "instance": self.instance_uuid, "lamport": n, "step": n })
+            };
+            let mut eval_payload = payload.clone();
+            eval_payload["request"]["requestId"] = json!(format!("{message_id}:{hook}"));
+            let (d, effective) = evaluate_policy(
+                self.policy.as_ref(),
+                hook,
+                &eval_payload,
+                Some(&hook_clock),
+                None,
+                Some(now),
+                30_000,
+                86_400_000,
+                None,
+            );
+            self.record_disposition(&d);
+            audit_entry =
+                self.append_session_audit(&session_id, hook, &eval_payload, &d, &hook_clock);
+            disposition = d
+                .get("disposition")
+                .and_then(Value::as_str)
+                .unwrap_or("deny")
+                .to_owned();
+            decision = d;
+            if disposition == "modify" {
+                payload = effective;
+                continue;
+            }
+            if matches!(disposition.as_str(), "deny" | "ask" | "defer") {
+                stop_hook = hook;
+                break;
+            }
+        }
         if disposition == "ask" {
             let ask_id = format!("ask-{seq}");
             self.asks.insert(
@@ -1444,7 +1484,7 @@ impl A2AService {
                     "askId": ask_id,
                     "dispatchId": dispatch_id,
                     "sessionId": session_id,
-                    "hook": "steps/agentTrigger",
+                    "hook": stop_hook,
                     "reason": decision.get("reason").cloned().unwrap_or(json!("")),
                     "requestHash": audit_entry.get("requestHash").cloned().unwrap_or(Value::Null),
                     "policyDigest": decision.get("policyDigest").cloned().unwrap_or(Value::Null),
@@ -1478,10 +1518,11 @@ impl A2AService {
         }
         if disposition == "deny" {
             self.dispatches_failed += 1;
+            let reason = decision.get("reason").and_then(Value::as_str).unwrap_or("");
             return Err(json!({
                 "status": "failed",
                 "dispatchId": dispatch_id,
-                "error": "policy_denied",
+                "error": format!("acs:deny:{stop_hook}:{reason}"),
                 "decision": decision,
                 "audit": audit_entry,
             }));
@@ -1513,7 +1554,6 @@ impl A2AService {
             }));
         }
 
-        let message_id = format!("re:{}:{dispatch_id}:{attempt}", self.instance_uuid);
         let parts = request
             .get("parts")
             .filter(|v| v.is_array())
@@ -2821,6 +2861,95 @@ mod tests {
         );
         svc.policy_error = Some("Cannot open RE_A2A_POLICY_PATH".to_owned());
         assert!(svc.status_json()["policyError"].is_string());
+    }
+    /// RealityEngine_CI#1229, A2A § 7.3 (golden vector V-G7): the five
+    /// pre-send hooks are decided in order; deny/ask/defer stop the dispatch at
+    /// that hook and no later hook is decided; modify carries its redaction on.
+    #[test]
+    fn egress_pre_send_sequence_1229() {
+        let rule = |disp: &str, hook: &str, extra: Value| {
+            let short = hook.trim_start_matches("steps/");
+            let mut then = json!({ "disposition": disp, "reason": format!("{disp}-at-{short}") });
+            if let Value::Object(m) = extra {
+                for (k, v) in m {
+                    then[k] = v;
+                }
+            }
+            json!({ "id": format!("{disp}-{short}"), "hook": hook,
+                "when": { "field": "extension.dispatch.skill", "op": "eq", "value": format!("{disp}@{short}") },
+                "then": then })
+        };
+        let mut rules: Vec<Value> = EGRESS_PRE_SEND_HOOKS
+            .iter()
+            .map(|h| rule("deny", h, json!({})))
+            .collect();
+        rules.push(rule("ask", "steps/agentTrigger", json!({})));
+        rules.push(rule("defer", "steps/turnStart", json!({ "deferMs": 5000 })));
+        rules.push(rule(
+            "modify",
+            "steps/userMessage",
+            json!({ "redact": ["prompt.text"] }),
+        ));
+        rules.push(
+            json!({ "id": "deny-redacted-prompt", "hook": "steps/toolCallRequest",
+            "when": { "field": "prompt.text", "op": "eq", "value": "[REDACTED]" },
+            "then": { "disposition": "deny", "reason": "saw-redacted-prompt" } }),
+        );
+        let policy = json!({ "policyVersion": "re-a2a-policy-v0.1",
+            "default": { "disposition": "allow", "reason": "default-allow" }, "rules": rules });
+        assert_eq!(
+            policy_digest(&policy),
+            "f9e51d27c0d3859f2049a94da3c1d4bdbbb7f0ea4aee2f96ba42e00f73146bb6"
+        );
+        let mut svc = A2AService::from_environment("inst-rust-1229".to_owned(), 5500);
+        svc.policy_digest = Some(policy_digest(&policy));
+        svc.policy = Some(policy);
+        let mut n = 0;
+        let mut dispatch = |svc: &mut A2AService, skill: &str| {
+            n += 1;
+            svc.dispatch_a2a_with_transport(
+                &json!({ "dispatchId": format!("disp-1229-{n}"), "targetUrl": "https://agent.localhost/a2a",
+                    "agentId": "agent-1", "skill": skill }),
+                None,
+                Some(|_: &str, _: &[(&str, &str)], rpc: &Value| {
+                    Ok(json!({ "jsonrpc": "2.0", "id": rpc["id"],
+                        "result": { "task": { "id": "t", "status": { "state": "TASK_STATE_COMPLETED" } } } }))
+                }),
+            )
+        };
+        let before = svc.decisions_allow;
+        assert_eq!(dispatch(&mut svc, "respond")["status"], "delivered");
+        assert!(
+            svc.decisions_allow - before >= 5,
+            "all-allow decides every pre-send hook"
+        );
+        for (i, h) in EGRESS_PRE_SEND_HOOKS.iter().enumerate() {
+            let short = h.trim_start_matches("steps/");
+            let before = svc.decisions_allow;
+            let out = dispatch(&mut svc, &format!("deny@{short}"));
+            assert_eq!(out["status"], "failed", "deny at {h}");
+            assert_eq!(out["error"], format!("acs:deny:{h}:deny-at-{short}"));
+            assert_eq!(
+                svc.decisions_allow - before,
+                i as u64,
+                "allows before deny at {h}"
+            );
+        }
+        let before = svc.decisions_allow;
+        let asked = dispatch(&mut svc, "ask@agentTrigger");
+        assert_eq!(asked["status"], "parked");
+        let ask_id = asked["askId"].as_str().unwrap().to_owned();
+        assert_eq!(svc.asks[&ask_id]["hook"], "steps/agentTrigger");
+        assert_eq!(svc.decisions_allow - before, 1);
+        let before = svc.decisions_allow;
+        let deferred = dispatch(&mut svc, "defer@turnStart");
+        assert_eq!(deferred["status"], "parked");
+        assert_eq!(deferred["decision"]["hook"], "steps/turnStart");
+        assert_eq!(svc.decisions_allow - before, 3);
+        assert_eq!(
+            dispatch(&mut svc, "modify@userMessage")["error"],
+            "acs:deny:steps/toolCallRequest:saw-redacted-prompt"
+        );
     }
 }
 
