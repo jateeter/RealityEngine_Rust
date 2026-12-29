@@ -136,3 +136,7 @@ The standing rules are in
 `../RealityEngine_CI/docs/ENGINEERING_CONTRACT.md`, which is
 authoritative. They are not listed or summarised here, so this file never
 falls behind the contract. Read it before changing anything here.
+
+## V0.0.4 shared-PE Source retirement
+
+`PATCH /api/sources/:id` accepts the guarded `reconcileExpired` snapshot extension. It retires only an expired, unchanged sensor region under the native state lock, with a late-reply cache fence. Foreign Source overlap, sensor aliases and current OSRE ownership are refused; global PE state and historical samples are retained. The integration and qualification contract belongs to RealityEngine_CI. This does not provide per-principal Source authorization or domain admission.
