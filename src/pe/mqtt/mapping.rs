@@ -189,7 +189,42 @@ fn match_one(topic: &[&str], filter: &[&str]) -> Option<Vec<String>> {
     (at == topic.len()).then_some(captures)
 }
 
+/// A source the MQTT integration declares when the bridge is enabled.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Declarable {
+    pub(crate) sensor_id: String,
+    pub(crate) topic: String,
+    pub(crate) offset: i64,
+    pub(crate) length: i64,
+    pub(crate) ttl_ms: i64,
+}
+
 impl Registry {
+    /// The sources declarable when the bridge is enabled, before any message
+    /// (RealityEngine_CI#163 points 1 and 2a, #1199): a rule whose topic filter
+    /// has no wildcard (`+`, `#`) is fed by that one topic, and a
+    /// `sensorIdTemplate` without captures (`{n}`) fixes the id (an empty one
+    /// resolves to the topic). Every other rule declares on first signal. In
+    /// declaration order; the rule of Scala's `MqttSources.declarable` and C++
+    /// `MappingRegistry::declarable_sources`.
+    pub(crate) fn declarable(&self) -> Vec<Declarable> {
+        self.rules
+            .iter()
+            .filter(|r| !r.topic_filter.contains(['+', '#']) && !r.sensor_id_template.contains('{'))
+            .map(|r| Declarable {
+                sensor_id: if r.sensor_id_template.is_empty() {
+                    r.topic_filter.clone()
+                } else {
+                    r.sensor_id_template.clone()
+                },
+                topic: r.topic_filter.clone(),
+                offset: r.offset,
+                length: r.length,
+                ttl_ms: r.ttl_ms,
+            })
+            .collect()
+    }
+
     /// C++ `MappingRegistry::from_json`: `{defaults?, mappings: [...]}`.
     pub(crate) fn from_json(root: &Value) -> Result<Self, String> {
         let defaults = &root["defaults"];
