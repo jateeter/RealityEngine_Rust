@@ -1505,3 +1505,211 @@ mod scoped_retirement_tests {
         assert!(pe.reconcile_expired_source("owned", &expected));
     }
 }
+
+#[cfg(test)]
+mod fold_declared_rule_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn temp_registry(entries: Value) -> (PathBuf, step::ArbitrationRegistry) {
+        let dir = std::env::temp_dir().join(format!(
+            "re-rust-fold-rule-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let domains = dir.join("domains");
+        std::fs::create_dir_all(&domains).unwrap();
+        std::fs::write(
+            domains.join("arbitration-registry.json"),
+            serde_json::to_vec(&json!({ "entries": entries })).unwrap(),
+        )
+        .unwrap();
+        let reg = step::ArbitrationRegistry::load(&dir);
+        (dir, reg)
+    }
+
+    fn sensor_with_origin(id: &str, origin: &str, offset: i64, length: i64) -> Source {
+        Source::from_json(&json!({
+            "id": id,
+            "name": id,
+            "type": "sensor",
+            "sensorId": id,
+            "origin": origin,
+            "region": { "offset": offset, "length": length },
+            "ttlMs": 300_000,
+            "active": false,
+            "lastValue": []
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn source_provider_maps_first_origin_segment_and_surface_aliases() {
+        let check = |origin: &str, expected: &str| {
+            let s = sensor_with_origin("s", origin, 0, 1);
+            assert_eq!(s.provider(), expected, "origin={origin}");
+        };
+        check("acp.openclaw.target.assessment", "acp");
+        check("openclaw", "acp");
+        check("openclaw.agent.reply", "acp");
+        check("ollama", "localai");
+        check("localaistack", "localai");
+        check("localai.x-mcp-y", "localai");
+        check("mqtt", "mqtt");
+        check("", "sensor");
+        check("signal", "sensor");
+
+        let seed = Source::from_json(&json!({
+            "id": "seed",
+            "name": "seed",
+            "type": "test",
+            "machineId": "m",
+            "machineName": "m",
+            "sequenceName": "s",
+            "region": { "offset": 0, "length": 1 },
+            "inputs": [[1.0]],
+            "loop": true,
+            "active": true
+        }))
+        .unwrap();
+        assert_eq!(seed.provider(), "synthetic");
+        assert_eq!(
+            step::determinism_rank(&sensor_with_origin("x", "somesurface.x", 0, 1).provider()),
+            1.0
+        );
+    }
+
+    #[test]
+    fn fold_applies_named_precedence_keeps_tm_for_unranked_and_aliases_openclaw() {
+        let (dir, reg) = temp_registry(json!([
+            { "cell": 50, "rule": "PRECEDENCE", "providerRanks": { "acp": 1, "machine": 3 } },
+            { "cell": 52, "rule": "PRECEDENCE", "providerRanks": { "acp": 3, "machine": 3 } },
+            { "cell": 53, "rule": "PRECEDENCE", "providerRanks": { "acp": 1, "machine": 3 } },
+            { "cell": 54, "rule": "PRECEDENCE", "providerRanks": { "acp": 1, "machine": 3 } },
+            { "cell": 55, "rule": "PRECEDENCE", "providerRanks": { "acp": 1, "machine": 3 } }
+        ]));
+
+        let mut pe = PerceptionEngine::new(64);
+        pe.registry = reg;
+
+        let mut space = vec![0.0; 64];
+        space[51] = 0.2;
+        pe.adopt_space(&space);
+
+        // Named provider (`acp.*`) over cells 50..53: 50 declared (acp:1 < machine:3),
+        // 51 undeclared, 52 declared with equal ranks (3 == 3).
+        pe.add_source(sensor_with_origin(
+            "agent",
+            "acp.openclaw.target.assessment",
+            50,
+            3,
+        ));
+        assert!(pe.update_sensor("agent", vec![1.0, 1.0, 1.0]));
+
+        // Unnamed synthetic seed on declared cell 53: keeps T_M with review=provider-unranked.
+        pe.add_source(
+            Source::from_json(&json!({
+                "id": "seed",
+                "name": "unnamed seed",
+                "type": "test",
+                "machineId": "m",
+                "machineName": "m",
+                "sequenceName": "s",
+                "region": { "offset": 53, "length": 1 },
+                "inputs": [[1.0]],
+                "loop": true,
+                "active": true
+            }))
+            .unwrap(),
+        );
+
+        // `openclaw` origin aliases to `acp`, so declared cell 54 applies PRECEDENCE.
+        pe.add_source(sensor_with_origin("openclaw-src", "openclaw", 54, 1));
+        assert!(pe.update_sensor("openclaw-src", vec![1.0]));
+
+        // Unranked live sensor (`mqtt`) on declared cell 55: keeps T_M with review=provider-unranked.
+        pe.add_source(sensor_with_origin("mqtt-src", "mqtt", 55, 1));
+        assert!(pe.update_sensor("mqtt-src", vec![1.0]));
+
+        for cell in 50..=55 {
+            pe.osre_fold
+                .insert(cell, ("Peer".to_owned(), "or".to_owned()));
+        }
+
+        let mut folds = Vec::new();
+        let v = pe.assemble_recording(Some(&mut folds));
+        assert!(
+            (v[50] - 0.0).abs() < 1e-12,
+            "PRECEDENCE: machine 0 beats acp 1"
+        );
+        assert!(
+            (v[51] - 1.0).abs() < 1e-12,
+            "undeclared cell keeps T_M = max(1, 0.2)"
+        );
+        assert!((v[52] - 1.0).abs() < 1e-12, "equal ranks fall back to T_M");
+        assert!((v[53] - 1.0).abs() < 1e-12, "unnamed synthetic keeps T_M");
+        assert!(
+            (v[54] - 0.0).abs() < 1e-12,
+            "openclaw aliases to acp under PRECEDENCE"
+        );
+        assert!((v[55] - 1.0).abs() < 1e-12, "unnamed mqtt keeps T_M");
+
+        let cells: Vec<i64> = folds.iter().map(|f| f["cell"].as_i64().unwrap()).collect();
+        assert_eq!(cells, vec![50, 51, 52, 53, 54, 55]);
+
+        // Cell 50: named acp -> declared-rule PRECEDENCE, osre kept.
+        assert_eq!(folds[0]["resolution"], json!("declared-rule"));
+        assert_eq!(folds[0]["rule"], json!("PRECEDENCE"));
+        assert_eq!(folds[0]["kept"], json!("osre"));
+        assert_eq!(folds[0]["source"]["provider"], json!("acp"));
+        assert_eq!(folds[0]["osre"]["machine"], json!("Peer"));
+        assert!(folds[0].get("review").is_none());
+
+        // Cell 51: undeclared -> osre-fold, no declaredRule or review.
+        assert_eq!(folds[1]["resolution"], json!("osre-fold"));
+        assert_eq!(folds[1]["operator"], json!("or"));
+        assert_eq!(folds[1]["kept"], json!("source"));
+        assert!(folds[1].get("declaredRule").is_none());
+        assert!(folds[1].get("review").is_none());
+
+        // Cell 52: declared equal ranks -> osre-fold with declaredRule, no provider-unranked review.
+        assert_eq!(folds[2]["resolution"], json!("osre-fold"));
+        assert_eq!(folds[2]["declaredRule"], json!("PRECEDENCE"));
+        assert!(folds[2].get("review").is_none());
+
+        // Cell 53: unnamed synthetic -> osre-fold with review=provider-unranked.
+        assert_eq!(folds[3]["resolution"], json!("osre-fold"));
+        assert_eq!(folds[3]["declaredRule"], json!("PRECEDENCE"));
+        assert_eq!(folds[3]["review"], json!("provider-unranked"));
+        assert_eq!(folds[3]["source"]["provider"], json!("synthetic"));
+
+        // Cell 54: openclaw alias -> acp -> declared-rule PRECEDENCE, osre kept.
+        assert_eq!(folds[4]["resolution"], json!("declared-rule"));
+        assert_eq!(folds[4]["rule"], json!("PRECEDENCE"));
+        assert_eq!(folds[4]["kept"], json!("osre"));
+        assert_eq!(folds[4]["source"]["provider"], json!("acp"));
+        assert!(folds[4].get("review").is_none());
+
+        // Cell 55: unnamed mqtt -> osre-fold with review=provider-unranked.
+        assert_eq!(folds[5]["resolution"], json!("osre-fold"));
+        assert_eq!(folds[5]["declaredRule"], json!("PRECEDENCE"));
+        assert_eq!(folds[5]["review"], json!("provider-unranked"));
+        assert_eq!(folds[5]["source"]["provider"], json!("mqtt"));
+
+        // Contention counters record on push only; assemble() does not mutate counters.
+        pe.record_contention();
+        assert_eq!(pe.contention.folds.len(), 6);
+        assert_eq!(pe.contention.counters.get("agent"), Some(&(1, 1)));
+        assert_eq!(pe.contention.counters.get("openclaw-src"), Some(&(1, 1)));
+        assert_eq!(pe.contention.counters.get("seed"), Some(&(1, 0)));
+        assert_eq!(pe.contention.counters.get("mqtt-src"), Some(&(1, 0)));
+
+        let _ = pe.assemble();
+        assert_eq!(pe.contention.counters.get("agent"), Some(&(1, 1)));
+
+        pe.reset(false);
+        assert!(pe.contention.folds.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
