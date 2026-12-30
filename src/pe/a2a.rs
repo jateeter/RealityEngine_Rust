@@ -1137,17 +1137,99 @@ impl A2AService {
         full
     }
 
+    fn is_word_ascii(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b == b'_'
+    }
+
+    fn is_b64u_ascii(b: u8) -> bool {
+        Self::is_word_ascii(b) || b == b'-'
+    }
+
+    fn contains_compact_jwt(s: &str) -> bool {
+        let bytes = s.as_bytes();
+        let n = bytes.len();
+        let mut i = 0;
+        while i + 7 < n {
+            if bytes[i] == b'e'
+                && bytes[i + 1] == b'y'
+                && bytes[i + 2] == b'J'
+                && (i == 0 || !Self::is_word_ascii(bytes[i - 1]))
+            {
+                let mut p = i + 3;
+                let p1 = p;
+                while p < n && Self::is_b64u_ascii(bytes[p]) {
+                    p += 1;
+                }
+                if p > p1 && p < n && bytes[p] == b'.' {
+                    p += 1;
+                    let p2 = p;
+                    while p < n && Self::is_b64u_ascii(bytes[p]) {
+                        p += 1;
+                    }
+                    if p > p2 && p < n && bytes[p] == b'.' {
+                        p += 1;
+                        let p3 = p;
+                        while p < n && Self::is_b64u_ascii(bytes[p]) {
+                            p += 1;
+                        }
+                        if p > p3 && (p == n || !Self::is_b64u_ascii(bytes[p])) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        false
+    }
+
+    fn is_forbidden_extension_key(kl: &str) -> bool {
+        matches!(
+            kl,
+            "token"
+                | "bearertoken"
+                | "bearer_token"
+                | "bearer-token"
+                | "accesstoken"
+                | "access_token"
+                | "access-token"
+                | "authorization"
+                | "aauthtoken"
+                | "aauth_token"
+                | "aauth-token"
+                | "aauthaccess"
+                | "aauth_access"
+                | "aauth-access"
+                | "signature-key"
+                | "signaturekey"
+                | "signature_key"
+                | "signature-input"
+                | "signatureinput"
+                | "signature_input"
+                | "privatekey"
+                | "private_key"
+        )
+    }
+
     fn contains_forbidden_token_key(node: &Value) -> bool {
         match node {
+            Value::String(s) => {
+                if Self::contains_compact_jwt(s) {
+                    return true;
+                }
+                let low = s.to_ascii_lowercase();
+                low.contains("bearer ") || low.contains("sig=jwt;")
+            }
             Value::Array(arr) => arr.iter().any(Self::contains_forbidden_token_key),
-            Value::Object(map) => map.iter().any(|(k, v)| {
-                let kl = k.to_ascii_lowercase();
-                kl == "token"
-                    || kl == "bearertoken"
-                    || kl == "accesstoken"
-                    || kl == "authorization"
-                    || Self::contains_forbidden_token_key(v)
-            }),
+            Value::Object(map) => {
+                if map.contains_key("kty") && map.contains_key("d") {
+                    return true;
+                }
+                map.iter().any(|(k, v)| {
+                    Self::is_forbidden_extension_key(&k.to_ascii_lowercase())
+                        || Self::contains_forbidden_token_key(v)
+                })
+            }
             _ => false,
         }
     }
@@ -2995,6 +3077,101 @@ mod tests {
         );
         assert_eq!(denied["status"], "failed");
         assert_eq!(denied["error"], "acs:deny:steps/toolCallResult");
+    }
+
+    #[test]
+    fn vx2_extension_credential_leak_check_covers_aauth_and_jwk_d() {
+        let mut svc = A2AService::from_environment("inst-rust-vx2".into(), 5800);
+        let mut headers = HeaderMap::new();
+        headers.insert("a2a-version", "1.0".parse().unwrap());
+        headers.insert("a2a-extensions", RE_EXTENSION_URI.parse().unwrap());
+
+        let leak_cases = [
+            (
+                "token key",
+                json!({"frame": {"capabilityScope": {"token": "secret-bearer-leak"}}}),
+            ),
+            (
+                "bearerToken key",
+                json!({"bearerToken": "secret-bearer-leak"}),
+            ),
+            (
+                "accessToken key",
+                json!({"frame": {"accessToken": "opaque-access-leak"}}),
+            ),
+            (
+                "signature-key",
+                json!({"frame": {"signature-key": "sig=jwt; jwt=\"eyJhbGciOiJFZDI1NTE5In0.eyJzdWIiOiJhIn0.c2ln\""}}),
+            ),
+            (
+                "aauthAccess",
+                json!({"frame": {"capabilityScope": {"aauthAccess": "eyJhbGciOiJFZDI1NTE5In0.eyJzdWIiOiJhIn0.c2ln"}}}),
+            ),
+            (
+                "signature-input",
+                json!({"dispatch": {"signature-input": "sig=(\"@method\")"}}),
+            ),
+            (
+                "private_key",
+                json!({"dispatch": {"private_key": "raw-key"}}),
+            ),
+            (
+                "private JWK kty+d",
+                json!({"dispatch": {"jwk": {"kty": "OKP", "crv": "Ed25519", "x": "pub", "d": "priv"}}}),
+            ),
+            (
+                "Authorization header",
+                json!({"headers": {"Authorization": "Bearer leaked-header"}}),
+            ),
+            (
+                "compact JWT string",
+                json!({"dispatch": {"note": "eyJhbGciOiJFZDI1NTE5In0.eyJzdWIiOiJhIn0.c2ln"}}),
+            ),
+            (
+                "Bearer string",
+                json!({"dispatch": {"note": "Bearer leaked-value"}}),
+            ),
+            (
+                "sig=jwt; string",
+                json!({"dispatch": {"note": "sig=jwt; jwt=\"abc\""}}),
+            ),
+        ];
+        for (label, ext) in leak_cases {
+            let rpc = json!({
+                "jsonrpc": "2.0",
+                "id": "rpc-vx2",
+                "method": "message/send",
+                "params": {"message": {"messageId": "m-vx2", "contextId": "s-vx2", "metadata": {RE_EXTENSION_URI: ext}}}
+            });
+            let (st, _, _) = svc.handle_rpc(&headers, &rpc);
+            assert_eq!(
+                st,
+                StatusCode::BAD_REQUEST,
+                "V-X2 case '{label}' must be refused 400"
+            );
+        }
+
+        let clean_ext = json!({
+            "profile": ["dispatch", "frame"],
+            "dispatch": {"dispatchId": "d-clean", "jwk": {"kty": "OKP", "crv": "Ed25519", "x": "pub"}},
+            "frame": {"assetId": "asset-1", "continuation": {"continuationId": "k-1"}, "generation": 1, "echo": {"tag": "e1"}, "capabilityScope": {"frameId": "asset-1", "scopes": ["pod:read"]}}
+        });
+        assert!(
+            !A2AService::contains_forbidden_token_key(&clean_ext),
+            "Clean extension with public JWK (no d) must not be flagged"
+        );
+        let clean_rpc = json!({
+            "jsonrpc": "2.0",
+            "id": "rpc-vx2-clean",
+            "method": "message/send",
+            "params": {"message": {"messageId": "m-vx2-clean", "contextId": "s-vx2-clean", "metadata": {RE_EXTENSION_URI: clean_ext}}}
+        });
+        let (clean_st, _, _) = svc.handle_rpc(&headers, &clean_rpc);
+        assert_eq!(
+            clean_st,
+            StatusCode::OK,
+            "Clean extension with public JWK (no d) must pass"
+        );
     }
 }
 
