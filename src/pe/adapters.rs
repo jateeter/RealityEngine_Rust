@@ -387,6 +387,10 @@ async fn commit(
         "provider": provider,
         "agent": if target.is_empty() { provider } else { target },
         "sourceMappingId": mapping_id,
+        // Top level, where the ingest's causedBy lookup reads it: inside
+        // metadata it named nothing, and this commit reported causedBy null
+        // (RealityEngine_CI#916).
+        "dispatchId": request.id,
         "correlationId": text_or(record, "correlationId", ""),
         "envelopeId": text_or(record, "envelopeId", ""),
         "completionId": completion_id,
@@ -1008,6 +1012,12 @@ mod tests {
             json!("agent.nurse.completion")
         );
         let delivered = record(&app, &id).await;
+        // The commit is caused by the dispatch it completes (RealityEngine_CI#916).
+        assert!(delivered["clock"].is_object());
+        assert_eq!(
+            reply["completion"]["completion"]["causedBy"],
+            delivered["clock"]
+        );
         assert_eq!(
             (
                 &delivered["status"],
@@ -1051,6 +1061,10 @@ mod tests {
         assert_eq!(
             reply["completion"]["completion"]["completionId"],
             json!("resp_1")
+        );
+        assert_eq!(
+            reply["completion"]["completion"]["causedBy"],
+            record(&app, &id).await["clock"]
         );
 
         let (status, reply) = send(
