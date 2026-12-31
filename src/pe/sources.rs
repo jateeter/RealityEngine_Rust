@@ -76,6 +76,8 @@ pub(crate) enum Detail {
         last_updated: Option<i64>,
         ttl_ms: i64,
         origin: String,
+        origin_instance: String,
+        foreign_origin: bool,
     },
     Simulated {
         pattern: &'static str,
@@ -129,6 +131,8 @@ pub(crate) fn localai_sensor(sensor_id: &str, name: &str, offset: i64, length: i
             last_updated: None,
             ttl_ms: 30000,
             origin: "localai".to_owned(),
+            origin_instance: String::new(),
+            foreign_origin: false,
         },
     }
 }
@@ -179,6 +183,8 @@ impl Source {
                 last_updated: j["lastUpdated"].as_f64().map(|n| n as i64),
                 ttl_ms: number("ttlMs", 5000.0) as i64,
                 origin: text("origin"),
+                origin_instance: text("originInstance"),
+                foreign_origin: j["foreignOrigin"].as_bool().unwrap_or(false),
             },
             _ => Detail::Simulated {
                 pattern: pattern(j["pattern"].as_str().unwrap_or("constant"))?,
@@ -282,9 +288,28 @@ impl Source {
         }
     }
 
-    fn origin(&self) -> &str {
+    pub(crate) fn origin(&self) -> &str {
         match &self.detail {
             Detail::Sensor { origin, .. } => origin,
+            _ => "",
+        }
+    }
+
+    pub(crate) fn is_foreign_origin(&self) -> bool {
+        matches!(
+            &self.detail,
+            Detail::Sensor {
+                foreign_origin: true,
+                ..
+            }
+        )
+    }
+
+    pub(crate) fn origin_instance(&self) -> &str {
+        match &self.detail {
+            Detail::Sensor {
+                origin_instance, ..
+            } => origin_instance,
             _ => "",
         }
     }
@@ -348,6 +373,8 @@ impl Source {
                 last_updated,
                 ttl_ms,
                 origin,
+                origin_instance,
+                foreign_origin,
             } => {
                 out["sensorId"] = json!(sensor_id);
                 out["lastValue"] = json!(last_value);
@@ -355,6 +382,12 @@ impl Source {
                 out["ttlMs"] = json!(ttl_ms);
                 if !origin.is_empty() {
                     out["origin"] = json!(origin);
+                }
+                if !origin_instance.is_empty() {
+                    out["originInstance"] = json!(origin_instance);
+                }
+                if *foreign_origin {
+                    out["foreignOrigin"] = json!(true);
                 }
             }
             Detail::Simulated {
@@ -454,12 +487,19 @@ impl PerceptionEngine {
         }
     }
 
-    /// C++ `add_source`: activity derived, the activation instant kept for a
-    /// source that stays active, the space grown to its region, its cursor
-    /// rewound.
-    pub(crate) fn add_source(&mut self, mut source: Source) -> Source {
+    /// Ownership-checked registration (AAUTH-16): refuses local/foreign or
+    /// cross-foreign ownership conflicts on the same source id.
+    pub(crate) fn add_source_checked(&mut self, mut source: Source) -> Result<Source, EngineError> {
         if source.id.is_empty() {
             source.id = format!("source-{}", new_machine_id().trim_start_matches("machine-"));
+        }
+        if let Some(prev) = self.sources.get(&source.id)
+            && (prev.is_foreign_origin() != source.is_foreign_origin()
+                || prev.origin_instance() != source.origin_instance())
+        {
+            return Err(EngineError::bad_request(
+                "source_ownership_conflict: foreign-origin and locally owned sources cannot merge or overwrite",
+            ));
         }
         source.active = source.validated(now());
         let continuing = self
@@ -485,7 +525,148 @@ impl PerceptionEngine {
             );
         }
         self.sources.insert(source.id.clone(), source.clone());
-        source
+        Ok(source)
+    }
+
+    /// C++ `add_source`: activity derived, the activation instant kept for a
+    /// source that stays active, the space grown to its region, its cursor
+    /// rewound.
+    pub(crate) fn add_source(&mut self, source: Source) -> Source {
+        let id = source.id.clone();
+        match self.add_source_checked(source) {
+            Ok(added) => added,
+            Err(_) => self.sources[&id].clone(),
+        }
+    }
+
+    /// Register a sensor Source from a committed A2A message/send payload,
+    /// isolating foreign-origin Sources under `foreign:<originUuid>:<baseId>` (AAUTH-16).
+    pub(crate) fn register_a2a_ingress_source(
+        &mut self,
+        values: &Value,
+        ext: &Value,
+        origin_instance: Option<&str>,
+        foreign_origin: bool,
+    ) -> Result<Option<Source>, EngineError> {
+        let Some(obj) = values.as_object() else {
+            return Ok(None);
+        };
+        let mut keys: Vec<&String> = obj.keys().collect();
+        keys.sort();
+        let mut nums = Vec::new();
+        for k in keys {
+            if let Some(v) = obj.get(k) {
+                if let Some(n) = v.as_f64() {
+                    nums.push(n);
+                } else if let Some(arr) = v.as_array() {
+                    for el in arr {
+                        if let Some(n) = el.as_f64() {
+                            nums.push(n);
+                        }
+                    }
+                }
+            }
+        }
+        if nums.is_empty() {
+            return Ok(None);
+        }
+
+        let ext_disp = ext.get("dispatch");
+        let ext_frame = ext.get("frame");
+        let base_id = ext_disp
+            .and_then(|d| d.get("sensorId"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                ext_frame
+                    .and_then(|f| f.get("assetId"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                ext_disp
+                    .and_then(|d| d.get("dispatchId"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("a2a-ingress");
+
+        let reg_obj = ext_disp
+            .and_then(|d| d.get("region"))
+            .filter(|r| r.is_object())
+            .or_else(|| {
+                ext_frame
+                    .and_then(|f| f.get("region"))
+                    .filter(|r| r.is_object())
+            });
+        let region = if let Some(r) = reg_obj {
+            let off = r.get("offset").and_then(Value::as_f64).unwrap_or(0.0) as i64;
+            let len = r.get("length").and_then(Value::as_f64).unwrap_or(0.0) as i64;
+            if off >= 0 && len > 0 {
+                Region {
+                    offset: off,
+                    length: len,
+                }
+            } else {
+                Region {
+                    offset: 0,
+                    length: nums.len() as i64,
+                }
+            }
+        } else {
+            Region {
+                offset: 0,
+                length: nums.len() as i64,
+            }
+        };
+        let ttl_ms = ext_disp
+            .and_then(|d| d.get("ttlMs"))
+            .and_then(Value::as_f64)
+            .map(|n| n as i64)
+            .filter(|&t| t > 0)
+            .unwrap_or(30000);
+
+        let src = if foreign_origin
+            && let Some(oi) = origin_instance.map(str::trim).filter(|s| !s.is_empty())
+        {
+            let low = oi.to_ascii_lowercase();
+            let uuid = low.strip_prefix("urn:uuid:").unwrap_or(&low);
+            let scoped = format!("foreign:{uuid}:{base_id}");
+            Source {
+                id: scoped.clone(),
+                name: scoped.clone(),
+                region,
+                active: true,
+                activated_at: 0,
+                detail: Detail::Sensor {
+                    sensor_id: scoped,
+                    last_value: nums,
+                    last_updated: Some(now()),
+                    ttl_ms,
+                    origin: format!("a2a.foreign.{uuid}"),
+                    origin_instance: format!("urn:uuid:{uuid}"),
+                    foreign_origin: true,
+                },
+            }
+        } else {
+            Source {
+                id: base_id.to_owned(),
+                name: format!("a2a:{base_id}"),
+                region,
+                active: true,
+                activated_at: 0,
+                detail: Detail::Sensor {
+                    sensor_id: base_id.to_owned(),
+                    last_value: nums,
+                    last_updated: Some(now()),
+                    ttl_ms,
+                    origin: "a2a".to_owned(),
+                    origin_instance: String::new(),
+                    foreign_origin: false,
+                },
+            }
+        };
+        self.add_source_checked(src).map(Some)
     }
 
     fn reconcile_expired_source(&mut self, id: &str, expected: &Value) -> bool {
@@ -1299,6 +1480,8 @@ impl PerceptionEngine {
                 last_updated: Some(now()),
                 ttl_ms: body["ttlMs"].as_f64().unwrap_or(30000.0) as i64,
                 origin: origin.clone(),
+                origin_instance: String::new(),
+                foreign_origin: false,
             },
         };
         if let Some(sensor_id) = body["sensorId"].as_str() {

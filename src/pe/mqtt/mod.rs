@@ -348,6 +348,8 @@ impl PerceptionEngine {
                     last_updated: None,
                     ttl_ms: if d.ttl_ms > 0 { d.ttl_ms } else { 30000 },
                     origin: "mqtt".to_owned(),
+                    origin_instance: String::new(),
+                    foreign_origin: false,
                 },
             });
             declared += 1;
@@ -387,6 +389,8 @@ impl PerceptionEngine {
                     last_updated: Some(now()),
                     ttl_ms: if ttl_ms > 0 { ttl_ms } else { 30000 },
                     origin: "mqtt".to_owned(),
+                    origin_instance: String::new(),
+                    foreign_origin: false,
                 },
             }))
         };

@@ -763,6 +763,15 @@ pub fn default_policy() -> Value {
 
 // ── In-Process K2 A2A Service ───────────────────────────────────────────────
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OriginAttribution {
+    pub foreign_origin: bool,
+    pub origin_instance: Option<String>,
+    pub origin_uuid: Option<String>,
+    pub agent_sub: Option<String>,
+    pub error: Option<&'static str>,
+}
+
 pub struct A2AService {
     instance_uuid: String,
     listen_port: u16,
@@ -780,6 +789,8 @@ pub struct A2AService {
     ask_order: VecDeque<String>,
     tasks: HashMap<String, Value>,
     task_order: VecDeque<String>,
+    inbound_frames: HashMap<String, Value>,
+    inbound_frame_order: VecDeque<String>,
     sequence_counter: u64,
     dispatches_total: u64,
     dispatches_delivered: u64,
@@ -798,6 +809,8 @@ pub struct A2AService {
 pub type DispatchStatusCallback<'a> = &'a mut dyn FnMut(&str, &str);
 pub type McpExecutor<'a> = &'a dyn Fn(&str, &Value) -> Value;
 pub type CommitIngressCallback<'a> = &'a mut dyn FnMut(&Value, &Value);
+pub type AttributedCommitIngressCallback<'a> =
+    &'a mut dyn FnMut(&Value, &Value, &OriginAttribution);
 
 impl A2AService {
     pub fn from_environment(instance_uuid: String, listen_port: u16) -> Self {
@@ -882,6 +895,8 @@ impl A2AService {
             ask_order: VecDeque::new(),
             tasks: HashMap::new(),
             task_order: VecDeque::new(),
+            inbound_frames: HashMap::new(),
+            inbound_frame_order: VecDeque::new(),
             sequence_counter: 0,
             dispatches_total: 0,
             dispatches_delivered: 0,
@@ -1909,19 +1924,114 @@ impl A2AService {
         })
     }
 
+    fn is_uuid_36(u: &str) -> bool {
+        let bytes = u.as_bytes();
+        if bytes.len() != 36 {
+            return false;
+        }
+        for (i, &b) in bytes.iter().enumerate() {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                if b != b'-' {
+                    return false;
+                }
+            } else if !b.is_ascii_hexdigit() {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn resolve_origin_attribution(&self, headers: &HeaderMap) -> OriginAttribution {
+        let verified = headers
+            .get("x-aauth-verified")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+        if !verified {
+            return OriginAttribution::default();
+        }
+        let agent_sub = headers
+            .get("x-aauth-agent-sub")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let raw_opt = headers
+            .get("x-aauth-origin-instance")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(raw) = raw_opt else {
+            return OriginAttribution {
+                agent_sub,
+                ..OriginAttribution::default()
+            };
+        };
+        let low = raw.to_ascii_lowercase();
+        let prefix = "urn:uuid:";
+        let Some(uuid) = low.strip_prefix(prefix) else {
+            return OriginAttribution {
+                agent_sub,
+                error: Some("invalid_origin_instance"),
+                ..OriginAttribution::default()
+            };
+        };
+        if !Self::is_uuid_36(uuid) {
+            return OriginAttribution {
+                agent_sub,
+                error: Some("invalid_origin_instance"),
+                ..OriginAttribution::default()
+            };
+        }
+        let own_low = self.instance_uuid.trim().to_ascii_lowercase();
+        let own_uuid = own_low.strip_prefix(prefix).unwrap_or(&own_low);
+        if uuid == own_uuid {
+            return OriginAttribution {
+                agent_sub,
+                ..OriginAttribution::default()
+            };
+        }
+        OriginAttribution {
+            foreign_origin: true,
+            origin_instance: Some(format!("{prefix}{uuid}")),
+            origin_uuid: Some(uuid.to_owned()),
+            agent_sub,
+            error: None,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn inbound_frames_json(&self) -> Value {
+        let mut map = serde_json::Map::new();
+        for (k, v) in &self.inbound_frames {
+            map.insert(k.clone(), v.clone());
+        }
+        Value::Object(map)
+    }
+
+    #[allow(dead_code)]
     pub fn handle_rpc(
         &mut self,
         headers: &HeaderMap,
         body: &Value,
     ) -> (StatusCode, Value, Option<(String, String)>) {
-        self.handle_rpc_with_commit(headers, body, None)
+        self.handle_rpc_with_attributed_commit(headers, body, None, None)
     }
 
+    #[allow(dead_code)]
     pub fn handle_rpc_with_commit(
         &mut self,
         headers: &HeaderMap,
         body: &Value,
         on_commit_ingress: Option<CommitIngressCallback<'_>>,
+    ) -> (StatusCode, Value, Option<(String, String)>) {
+        self.handle_rpc_with_attributed_commit(headers, body, on_commit_ingress, None)
+    }
+
+    pub fn handle_rpc_with_attributed_commit(
+        &mut self,
+        headers: &HeaderMap,
+        body: &Value,
+        on_commit_ingress: Option<CommitIngressCallback<'_>>,
+        on_attributed_commit: Option<AttributedCommitIngressCallback<'_>>,
     ) -> (StatusCode, Value, Option<(String, String)>) {
         if !body.is_object() {
             return (
@@ -2072,6 +2182,14 @@ impl A2AService {
                 None,
             );
         }
+        let origin_attr = self.resolve_origin_attribution(headers);
+        if let Some(origin_err) = origin_attr.error {
+            return (
+                StatusCode::BAD_REQUEST,
+                Self::jsonrpc_error(rpc_id, -32602, origin_err, None),
+                None,
+            );
+        }
 
         let ext_ctx = ext.get("context").cloned().unwrap_or(json!({}));
         let ext_disp = ext.get("dispatch").cloned().unwrap_or(json!({}));
@@ -2087,24 +2205,41 @@ impl A2AService {
             })
             .unwrap_or("default")
             .to_owned();
+        let audit_session_id = if let Some(ref oi) = origin_attr.origin_instance
+            && origin_attr.foreign_origin
+        {
+            format!("foreign:{oi}:{session_id}")
+        } else {
+            session_id.clone()
+        };
         let dispatch_id = ext_disp
             .get("dispatchId")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
         let msg_id = msg.get("messageId").and_then(Value::as_str).unwrap_or("");
-        let preparer = ext_disp
+        let raw_preparer = ext_disp
             .get("preparer")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                ext_disp
-                    .get("instanceUuid")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-            })
-            .unwrap_or(&self.instance_uuid)
-            .to_owned();
+            .filter(|s| !s.is_empty());
+        let preparer = if let Some(ref oi) = origin_attr.origin_instance
+            && origin_attr.foreign_origin
+        {
+            raw_preparer
+                .filter(|&p| p != self.instance_uuid)
+                .unwrap_or(oi.as_str())
+                .to_owned()
+        } else {
+            raw_preparer
+                .or_else(|| {
+                    ext_disp
+                        .get("instanceUuid")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or(&self.instance_uuid)
+                .to_owned()
+        };
         let hook = ext
             .get("hook")
             .and_then(Value::as_str)
@@ -2127,6 +2262,21 @@ impl A2AService {
         };
         let now = now_ms() as i64;
         let clock = json!({ "instance": self.instance_uuid, "lamport": seq, "step": seq });
+        let mut caller_obj = params
+            .get("caller")
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or(json!({ "service": "a2a-caller" }));
+        if origin_attr.foreign_origin
+            && let Some(ref oi) = origin_attr.origin_instance
+            && let Some(map) = caller_obj.as_object_mut()
+        {
+            map.insert("originInstance".to_owned(), json!(oi));
+            map.insert("foreignOrigin".to_owned(), json!(true));
+            if let Some(ref sub) = origin_attr.agent_sub {
+                map.insert("agentSub".to_owned(), json!(sub));
+            }
+        }
         let eval_payload = json!({
             "request": {
                 "requestId": req_id,
@@ -2134,7 +2284,7 @@ impl A2AService {
                 "nonce": msg.get("nonce").and_then(Value::as_str).unwrap_or(""),
                 "timestampMs": msg.get("timestampMs").and_then(Value::as_i64).unwrap_or(now),
             },
-            "caller": params.get("caller").filter(|v| v.is_object()).cloned().unwrap_or(json!({ "service": "a2a-caller" })),
+            "caller": caller_obj,
             "extension": ext,
             "message": msg,
         });
@@ -2152,7 +2302,7 @@ impl A2AService {
         );
         self.record_disposition(&decision);
         let audit_entry =
-            self.append_session_audit(&session_id, &hook, &eval_payload, &decision, &clock);
+            self.append_session_audit(&audit_session_id, &hook, &eval_payload, &decision, &clock);
         let disposition = decision
             .get("disposition")
             .and_then(Value::as_str)
@@ -2173,6 +2323,7 @@ impl A2AService {
                     "sessionId": session_id,
                     "timestampMs": now,
                 },
+                "caller": caller_obj,
                 "extension": ext,
                 "values": commit_vals,
             });
@@ -2189,7 +2340,7 @@ impl A2AService {
             );
             self.record_disposition(&c_dec);
             let c_audit = self.append_session_audit(
-                &session_id,
+                &audit_session_id,
                 "steps/memoryStore",
                 &c_payload,
                 &c_dec,
@@ -2200,6 +2351,9 @@ impl A2AService {
                 self.commits_allowed += 1;
                 if let Some(cb) = on_commit_ingress {
                     cb(&commit_vals, ext);
+                }
+                if let Some(cb) = on_attributed_commit {
+                    cb(&commit_vals, ext, &origin_attr);
                 }
             } else {
                 self.commits_denied += 1;
@@ -2219,20 +2373,25 @@ impl A2AService {
         let mut ask_id = String::new();
         if disposition == "ask" {
             ask_id = format!("ask-{seq}");
-            self.asks.insert(
-                ask_id.clone(),
-                json!({
-                    "askId": ask_id,
-                    "dispatchId": eff_dispatch_id,
-                    "sessionId": session_id,
-                    "hook": hook,
-                    "reason": decision.get("reason").cloned().unwrap_or(json!("")),
-                    "requestHash": audit_entry.get("requestHash").cloned().unwrap_or(Value::Null),
-                    "policyDigest": decision.get("policyDigest").cloned().unwrap_or(Value::Null),
-                    "preparer": preparer,
-                    "status": "pending",
-                }),
-            );
+            let mut ask_val = json!({
+                "askId": ask_id,
+                "dispatchId": eff_dispatch_id,
+                "sessionId": session_id,
+                "hook": hook,
+                "reason": decision.get("reason").cloned().unwrap_or(json!("")),
+                "requestHash": audit_entry.get("requestHash").cloned().unwrap_or(Value::Null),
+                "policyDigest": decision.get("policyDigest").cloned().unwrap_or(Value::Null),
+                "preparer": preparer,
+                "status": "pending",
+            });
+            if origin_attr.foreign_origin
+                && let Some(ref oi) = origin_attr.origin_instance
+                && let Some(map) = ask_val.as_object_mut()
+            {
+                map.insert("originInstance".to_owned(), json!(oi));
+                map.insert("foreignOrigin".to_owned(), json!(true));
+            }
+            self.asks.insert(ask_id.clone(), ask_val);
             self.ask_order.push_back(ask_id.clone());
             while self.ask_order.len() > 256 {
                 if let Some(old) = self.ask_order.pop_front() {
@@ -2247,7 +2406,7 @@ impl A2AService {
             "deny" => "TASK_STATE_FAILED",
             _ => "TASK_STATE_COMPLETED",
         };
-        let task_obj = json!({
+        let mut task_obj = json!({
             "id": task_id,
             "contextId": session_id,
             "status": { "state": task_state },
@@ -2259,11 +2418,65 @@ impl A2AService {
                 }
             ],
         });
+        if origin_attr.foreign_origin
+            && let Some(ref oi) = origin_attr.origin_instance
+            && let Some(map) = task_obj.as_object_mut()
+        {
+            map.insert("originInstance".to_owned(), json!(oi));
+            map.insert("foreignOrigin".to_owned(), json!(true));
+        }
         self.tasks.insert(task_id.clone(), task_obj.clone());
-        self.task_order.push_back(task_id);
+        self.task_order.push_back(task_id.clone());
         while self.task_order.len() > 256 {
             if let Some(old) = self.task_order.pop_front() {
                 self.tasks.remove(&old);
+            }
+        }
+
+        if disposition != "deny"
+            && let Some(frame_obj) = ext.get("frame").filter(|v| v.is_object())
+        {
+            let asset_id = frame_obj
+                .get("assetId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let cont_id = frame_obj
+                .get("continuation")
+                .and_then(|c| c.get("continuationId"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let (frame_key, owner_inst) = if let Some(ref oi) = origin_attr.origin_instance
+                && origin_attr.foreign_origin
+            {
+                (format!("foreign:{oi}:{asset_id}:{cont_id}"), oi.clone())
+            } else {
+                (
+                    format!("local:{asset_id}:{cont_id}"),
+                    self.instance_uuid.clone(),
+                )
+            };
+            let mut rec = json!({
+                "ownerInstance": owner_inst,
+                "foreignOrigin": origin_attr.foreign_origin,
+                "taskId": task_id,
+                "dispatchId": eff_dispatch_id,
+                "sessionId": session_id,
+                "frame": frame_obj.clone(),
+            });
+            if origin_attr.foreign_origin
+                && let Some(ref oi) = origin_attr.origin_instance
+                && let Some(map) = rec.as_object_mut()
+            {
+                map.insert("originInstance".to_owned(), json!(oi));
+            }
+            if !self.inbound_frames.contains_key(&frame_key) {
+                self.inbound_frame_order.push_back(frame_key.clone());
+            }
+            self.inbound_frames.insert(frame_key, rec);
+            while self.inbound_frame_order.len() > 256 {
+                if let Some(old) = self.inbound_frame_order.pop_front() {
+                    self.inbound_frames.remove(&old);
+                }
             }
         }
 
@@ -2284,32 +2497,36 @@ impl A2AService {
                 } else {
                     Some((dispatch_id, "parked".to_owned()))
                 };
-                (
-                    StatusCode::OK,
-                    Self::jsonrpc_ok(
-                        rpc_id,
-                        json!({
-                            "task": task_obj,
-                            "askId": ask_id,
-                            "decision": decision,
-                            "audit": audit_entry,
-                        }),
-                    ),
-                    d_upd,
-                )
+                let mut res = json!({
+                    "task": task_obj,
+                    "askId": ask_id,
+                    "decision": decision,
+                    "audit": audit_entry,
+                });
+                if origin_attr.foreign_origin
+                    && let Some(ref oi) = origin_attr.origin_instance
+                    && let Some(map) = res.as_object_mut()
+                {
+                    map.insert("originInstance".to_owned(), json!(oi));
+                    map.insert("foreignOrigin".to_owned(), json!(true));
+                }
+                (StatusCode::OK, Self::jsonrpc_ok(rpc_id, res), d_upd)
             }
-            _ => (
-                StatusCode::OK,
-                Self::jsonrpc_ok(
-                    rpc_id,
-                    json!({
-                        "task": task_obj,
-                        "decision": decision,
-                        "audit": audit_entry,
-                    }),
-                ),
-                None,
-            ),
+            _ => {
+                let mut res = json!({
+                    "task": task_obj,
+                    "decision": decision,
+                    "audit": audit_entry,
+                });
+                if origin_attr.foreign_origin
+                    && let Some(ref oi) = origin_attr.origin_instance
+                    && let Some(map) = res.as_object_mut()
+                {
+                    map.insert("originInstance".to_owned(), json!(oi));
+                    map.insert("foreignOrigin".to_owned(), json!(true));
+                }
+                (StatusCode::OK, Self::jsonrpc_ok(rpc_id, res), None)
+            }
         }
     }
 }
@@ -2377,12 +2594,26 @@ pub(crate) async fn rpc(
 ) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
     let body = body_of(&body)?;
     let a2a = Arc::clone(&read(&pe)?.a2a);
+    let mut pending_commit: Option<(Value, Value, OriginAttribution)> = None;
     let (status_code, resp_body, dispatch_update) = {
         let mut guard = a2a
             .lock()
             .map_err(|_| error_response(EngineError::internal("a2a lock poisoned")))?;
-        guard.handle_rpc(&headers, &body)
+        let mut attr_cb = |vals: &Value, ext: &Value, origin: &OriginAttribution| {
+            pending_commit = Some((vals.clone(), ext.clone(), origin.clone()));
+        };
+        guard.handle_rpc_with_attributed_commit(&headers, &body, None, Some(&mut attr_cb))
     };
+    if let Some((vals, ext, origin)) = pending_commit
+        && let Ok(mut engine) = write(&pe)
+    {
+        let _ = engine.register_a2a_ingress_source(
+            &vals,
+            &ext,
+            origin.origin_instance.as_deref(),
+            origin.foreign_origin,
+        );
+    }
     if let Some((dispatch_id, next_st)) = dispatch_update
         && let Ok(mut engine) = write(&pe)
     {
@@ -3172,6 +3403,288 @@ mod tests {
             StatusCode::OK,
             "Clean extension with public JWK (no d) must pass"
         );
+    }
+
+    #[test]
+    fn aauth_16_foreign_origin_attribution_152() {
+        let own_uuid = "11111111-1111-4111-8111-111111111111";
+        let foreign_uuid_a = "22222222-2222-4222-8222-222222222222";
+        let foreign_urn_a = format!("urn:uuid:{foreign_uuid_a}");
+        let foreign_uuid_b = "33333333-3333-4333-8333-333333333333";
+        let foreign_urn_b = format!("urn:uuid:{foreign_uuid_b}");
+        let preserved_inst = "44444444-4444-4444-8444-444444444444";
+
+        let mut svc = A2AService::from_environment(own_uuid.to_owned(), 5800);
+        svc.policy = Some(default_policy());
+        let mut pe = PerceptionEngine::new(8);
+
+        // Seed locally owned Source "asset-shared"
+        pe.add_source(sources::Source {
+            id: "asset-shared".to_owned(),
+            name: "local-asset-shared".to_owned(),
+            region: sources::Region {
+                offset: 0,
+                length: 1,
+            },
+            active: true,
+            activated_at: 0,
+            detail: sources::Detail::Sensor {
+                sensor_id: "asset-shared".to_owned(),
+                last_value: vec![0.9],
+                last_updated: Some(sources::now()),
+                ttl_ms: 30000,
+                origin: "localai".to_owned(),
+                origin_instance: String::new(),
+                foreign_origin: false,
+            },
+        });
+
+        let make_rpc = |id: &str,
+                        asset_id: &str,
+                        cont_id: &str,
+                        generation: i64,
+                        frame_inst: &str,
+                        val: f64,
+                        req_app: bool| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "SendMessage",
+                "params": {
+                    "message": {
+                        "messageId": format!("m-{id}"),
+                        "contextId": "sess-shared",
+                        "parts": [{ "data": { "values": { "score": val } } }],
+                        "metadata": {
+                            RE_EXTENSION_URI: {
+                                "profile": ["dispatch", "frame"],
+                                "dispatch": {
+                                    "dispatchId": format!("disp-{id}"),
+                                    "sensorId": asset_id,
+                                    "requiresApproval": req_app,
+                                },
+                                "frame": {
+                                    "assetId": asset_id,
+                                    "instanceUuid": frame_inst,
+                                    "continuation": { "continuationId": cont_id, "generation": generation },
+                                },
+                            }
+                        }
+                    }
+                }
+            })
+        };
+
+        let make_hdrs = |pairs: &[(&str, &str)]| {
+            let mut h = HeaderMap::new();
+            h.insert("a2a-version", "1.0".parse().unwrap());
+            h.insert("a2a-extensions", RE_EXTENSION_URI.parse().unwrap());
+            for &(k, v) in pairs {
+                h.insert(
+                    axum::http::header::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                    v.parse().unwrap(),
+                );
+            }
+            h
+        };
+
+        let call_rpc =
+            |svc: &mut A2AService, pe: &mut PerceptionEngine, hdrs: &HeaderMap, body: &Value| {
+                let mut commit_cb = |vals: &Value, ext: &Value, origin: &OriginAttribution| {
+                    let _ = pe.register_a2a_ingress_source(
+                        vals,
+                        ext,
+                        origin.origin_instance.as_deref(),
+                        origin.foreign_origin,
+                    );
+                };
+                svc.handle_rpc_with_attributed_commit(hdrs, body, None, Some(&mut commit_cb))
+            };
+
+        // 1. Own-instance ingress
+        let local_hdrs = make_hdrs(&[("x-aauth-verified", "true")]);
+        let (st, res, _) = call_rpc(
+            &mut svc,
+            &mut pe,
+            &local_hdrs,
+            &make_rpc("local-1", "asset-local", "k-1", 1, own_uuid, 0.75, false),
+        );
+        assert_eq!(st, StatusCode::OK);
+        assert!(res["result"].get("foreignOrigin").is_none());
+        let local_src = pe.sources.get("asset-local").unwrap();
+        assert!(!local_src.is_foreign_origin());
+        assert_eq!(local_src.origin(), "a2a");
+
+        // Record local frame for asset-shared:k-1 without touching seeded Source
+        let (st_ls, _, _) = svc.handle_rpc(
+            &local_hdrs,
+            &make_rpc(
+                "local-shared",
+                "asset-shared",
+                "k-1",
+                1,
+                own_uuid,
+                0.9,
+                false,
+            ),
+        );
+        assert_eq!(st_ls, StatusCode::OK);
+
+        // 2. Unverified X-AAuth-Origin-Instance ignored
+        let unv_hdrs = make_hdrs(&[("x-aauth-origin-instance", &foreign_urn_a)]);
+        let (st, res, _) = call_rpc(
+            &mut svc,
+            &mut pe,
+            &unv_hdrs,
+            &make_rpc("unv-1", "asset-unv", "k-unv", 1, own_uuid, 0.5, false),
+        );
+        assert_eq!(st, StatusCode::OK);
+        assert!(res["result"].get("foreignOrigin").is_none());
+
+        // 3. Verified self-URN treated as own-instance
+        let own_urn = format!("urn:uuid:{own_uuid}");
+        let self_hdrs = make_hdrs(&[
+            ("x-aauth-verified", "true"),
+            ("x-aauth-origin-instance", &own_urn),
+        ]);
+        let (st, res, _) = call_rpc(
+            &mut svc,
+            &mut pe,
+            &self_hdrs,
+            &make_rpc("self-1", "asset-self", "k-self", 1, own_uuid, 0.4, false),
+        );
+        assert_eq!(st, StatusCode::OK);
+        assert!(res["result"].get("foreignOrigin").is_none());
+
+        // 4. Verified malformed X-AAuth-Origin-Instance refused 400
+        let bad_hdrs = make_hdrs(&[
+            ("x-aauth-verified", "true"),
+            ("x-aauth-origin-instance", "not-a-valid-urn"),
+        ]);
+        let (st, res, _) = call_rpc(
+            &mut svc,
+            &mut pe,
+            &bad_hdrs,
+            &make_rpc("bad-1", "asset-bad", "k-bad", 1, own_uuid, 0.1, false),
+        );
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(res["error"]["message"], "invalid_origin_instance");
+
+        // 5. Verified cross-instance ingress colliding with local asset-shared & k-1
+        let foreign_hdrs_a = make_hdrs(&[
+            ("x-aauth-verified", "true"),
+            ("x-aauth-origin-instance", &foreign_urn_a),
+            ("x-aauth-agent-sub", "aauth:peer@agents.realityengine.local"),
+        ]);
+        let (st, res, _) = call_rpc(
+            &mut svc,
+            &mut pe,
+            &foreign_hdrs_a,
+            &make_rpc(
+                "foreign-a",
+                "asset-shared",
+                "k-1",
+                9,
+                preserved_inst,
+                0.2,
+                false,
+            ),
+        );
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(res["result"]["foreignOrigin"], true);
+        assert_eq!(res["result"]["originInstance"], foreign_urn_a);
+        assert_eq!(res["result"]["task"]["originInstance"], foreign_urn_a);
+        let art_frame =
+            &res["result"]["task"]["artifacts"][0]["metadata"][RE_EXTENSION_URI]["frame"];
+        assert_eq!(art_frame["instanceUuid"], preserved_inst);
+        assert_eq!(art_frame["continuation"]["generation"], 9);
+
+        // Local Source untouched, foreign Source isolated and attributed
+        let still_local = pe.sources.get("asset-shared").unwrap();
+        assert!(!still_local.is_foreign_origin());
+        assert_eq!(still_local.origin(), "localai");
+        if let sources::Detail::Sensor { ref last_value, .. } = still_local.detail {
+            assert_eq!(last_value, &vec![0.9]);
+        }
+        let foreign_src_id_a = format!("foreign:{foreign_uuid_a}:asset-shared");
+        let foreign_src_a = pe.sources.get(&foreign_src_id_a).unwrap().clone();
+        assert!(foreign_src_a.is_foreign_origin());
+        assert_eq!(foreign_src_a.origin_instance(), foreign_urn_a);
+        assert_eq!(
+            foreign_src_a.origin(),
+            format!("a2a.foreign.{foreign_uuid_a}")
+        );
+        if let sources::Detail::Sensor { ref last_value, .. } = foreign_src_a.detail {
+            assert_eq!(last_value, &vec![0.2]);
+        }
+
+        // Direct ownership conflict refused
+        let mut conflicting = foreign_src_a.clone();
+        conflicting.id = "asset-shared".to_owned();
+        assert!(pe.add_source_checked(conflicting).is_err());
+
+        // Frame isolation
+        let frames = svc.inbound_frames_json();
+        assert_eq!(frames["local:asset-shared:k-1"]["ownerInstance"], own_uuid);
+        assert_eq!(
+            frames["local:asset-shared:k-1"]["frame"]["continuation"]["generation"],
+            1
+        );
+        let fk = format!("foreign:{foreign_urn_a}:asset-shared:k-1");
+        assert_eq!(frames[&fk]["ownerInstance"], foreign_urn_a);
+        assert_eq!(frames[&fk]["originInstance"], foreign_urn_a);
+        assert_eq!(frames[&fk]["frame"]["instanceUuid"], preserved_inst);
+
+        // Foreign ask attribution: preparer is foreign URN, never own UUID
+        let (ask_st, ask_res, _) = call_rpc(
+            &mut svc,
+            &mut pe,
+            &foreign_hdrs_a,
+            &make_rpc(
+                "foreign-ask",
+                "asset-ask",
+                "k-ask",
+                2,
+                preserved_inst,
+                0.3,
+                true,
+            ),
+        );
+        assert_eq!(ask_st, StatusCode::OK);
+        let ask_id = ask_res["result"]["askId"].as_str().unwrap();
+        let ask = svc.asks.get(ask_id).unwrap();
+        assert_eq!(ask["preparer"], foreign_urn_a);
+        assert_eq!(ask["originInstance"], foreign_urn_a);
+        assert_eq!(ask["foreignOrigin"], true);
+
+        // Second distinct foreign instance isolated
+        let foreign_hdrs_b = make_hdrs(&[
+            ("x-aauth-verified", "true"),
+            ("x-aauth-origin-instance", &foreign_urn_b),
+        ]);
+        let (st_b, _, _) = call_rpc(
+            &mut svc,
+            &mut pe,
+            &foreign_hdrs_b,
+            &make_rpc(
+                "foreign-b",
+                "asset-shared",
+                "k-1",
+                12,
+                foreign_uuid_b,
+                0.6,
+                false,
+            ),
+        );
+        assert_eq!(st_b, StatusCode::OK);
+        assert!(
+            pe.sources
+                .contains_key(&format!("foreign:{foreign_uuid_b}:asset-shared"))
+        );
+        if let sources::Detail::Sensor { ref last_value, .. } = pe.sources[&foreign_src_id_a].detail
+        {
+            assert_eq!(last_value, &vec![0.2]);
+        }
     }
 }
 

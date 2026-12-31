@@ -177,6 +177,8 @@ pub(crate) async fn inject(pe: &SharedPe) {
                 last_updated: Some(sources::now()),
                 ttl_ms: 86_400_000,
                 origin: "mutation".to_owned(),
+                origin_instance: String::new(),
+                foreign_origin: false,
             },
         });
     }
