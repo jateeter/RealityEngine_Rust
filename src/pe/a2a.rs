@@ -3366,6 +3366,14 @@ mod tests {
                 "sig=jwt; string",
                 json!({"dispatch": {"note": "sig=jwt; jwt=\"abc\""}}),
             ),
+            (
+                "ASCII uppercase TOKEN",
+                json!({"dispatch": {"TOKEN": "secret"}}),
+            ),
+            (
+                "ASCII uppercase SIG=JWT;",
+                json!({"dispatch": {"note": "SIG=JWT; jwt=\"abc\""}}),
+            ),
         ];
         for (label, ext) in leak_cases {
             let rpc = json!({
@@ -3379,6 +3387,41 @@ mod tests {
                 st,
                 StatusCode::BAD_REQUEST,
                 "V-X2 case '{label}' must be refused 400"
+            );
+        }
+
+        // CI#1270: ASCII-only case folding — non-ASCII Kelvin sign (U+212A) and
+        // Turkish dotted-I (U+0130) must NOT fold into forbidden ASCII keys/snippets.
+        let allowed_non_ascii = [
+            (
+                "Kelvin sign toKen",
+                json!({"dispatch": {"dispatchId": "d-vx2-u1", "to\u{212A}en": "not-a-credential"}}),
+            ),
+            (
+                "Kelvin sign Kty+d",
+                json!({"dispatch": {"dispatchId": "d-vx2-u2", "jwk": {"\u{212A}ty": "OKP", "d": "not-a-jwk"}}}),
+            ),
+            (
+                "Turkish dotted-I key and string",
+                json!({"dispatch": {"dispatchId": "d-vx2-u3", "author\u{0130}zation": "s\u{0130}g=jwt; note"}}),
+            ),
+        ];
+        for (idx, (label, ext)) in allowed_non_ascii.iter().enumerate() {
+            assert!(
+                !A2AService::contains_forbidden_token_key(ext),
+                "V-X2 ASCII-only folding must allow '{label}'"
+            );
+            let rpc = json!({
+                "jsonrpc": "2.0",
+                "id": format!("rpc-vx2-u-{idx}"),
+                "method": "message/send",
+                "params": {"message": {"messageId": format!("m-vx2-u-{idx}"), "contextId": format!("s-vx2-u-{idx}"), "metadata": {RE_EXTENSION_URI: ext}}}
+            });
+            let (st, _, _) = svc.handle_rpc(&headers, &rpc);
+            assert_eq!(
+                st,
+                StatusCode::OK,
+                "V-X2 ASCII-only folding '{label}' must pass 200"
             );
         }
 
